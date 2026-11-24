@@ -633,14 +633,15 @@ def _build_multistart_table(theta_starts):
     -------
     pd.DataFrame
         Starting values plus ``converged_<theta>``, ``final_objective``,
-        ``solver_termination`` and ``solve_time`` columns, all missing
-        (NaN or None) until filled.
+        ``solver_termination``, ``initialization_termination`` and
+        ``solve_time`` columns, all missing (NaN or None) until filled.
     """
     multistart_result = theta_starts.copy()
     for name in theta_starts.columns:
         multistart_result[f"converged_{name}"] = np.nan
     multistart_result["final_objective"] = np.nan
     multistart_result["solver_termination"] = None
+    multistart_result["initialization_termination"] = None
     multistart_result["solve_time"] = np.nan
     return multistart_result
 
@@ -1866,6 +1867,10 @@ class Estimator:
 
         model.theta_link_constraints = pyo.ConstraintList()
 
+        # Theta values each Experiment built its model with (its states are
+        # consistent with these). Used by _initialize_scenario_states.
+        model._parmest_experiment_theta = {}
+
         # Link scenario-local theta variables to the parent/global EF theta vars.
         # CUIDs are used for component lookup. Names are only used to index the
         # parent EF theta variable.
@@ -1882,6 +1887,7 @@ class Estimator:
                         f"in scenario block {i}."
                     )
 
+                model._parmest_experiment_theta[i, name] = child_theta_var.value
                 child_theta_var.set_value(theta_value)
 
                 if fix_theta or name in fixed_theta_values:
@@ -1934,6 +1940,164 @@ class Estimator:
                 setattr(self, attr, state[attr])
             elif hasattr(self, attr):
                 delattr(self, attr)
+
+    def _copy_scenario_values(self, source, target):
+        """
+        Copy the free variable values of a solved extensive form model into a
+        new one with the same scenario blocks (used to warm start a profile
+        grid value from the previous one)
+
+        Fixed variables (data, experiment inputs, fixed thetas) keep the
+        target's values. The theta values of the source blocks are recorded
+        as the target's ``_parmest_experiment_theta``, since the copied states
+        are consistent with them.
+
+        Parameters
+        ----------
+        source : ConcreteModel
+            Solved extensive form model from _create_scenario_blocks.
+        target : ConcreteModel
+            New extensive form model built for the same experiments.
+        """
+        theta_names = list(target._parmest_theta_names)
+        for name in theta_names:
+            if not target.parmest_theta[name].fixed:
+                target.parmest_theta[name].set_value(
+                    pyo.value(source.parmest_theta[name])
+                )
+        for i in target.scenario_indices:
+            source_block = source.exp_scenarios[i]
+            target_block = target.exp_scenarios[i]
+            for target_var in target_block.component_data_objects(
+                pyo.Var, descend_into=True
+            ):
+                if target_var.fixed:
+                    continue
+                cuid = ComponentUID(target_var, context=target_block)
+                source_var = cuid.find_component_on(source_block)
+                if source_var is not None and source_var.value is not None:
+                    target_var.set_value(source_var.value, skip_validation=True)
+            for name, cuid in zip(theta_names, target._parmest_theta_cuids):
+                source_theta = cuid.find_component_on(source_block)
+                target._parmest_experiment_theta[i, name] = source_theta.value
+
+    def _initialize_scenario_states(self, model):
+        """
+        Initialize the states of each scenario block at its current theta
+
+        Each experiment model is built by its Experiment class, usually with
+        states that are consistent with the Experiment's own theta values. When
+        theta is moved to a new point (a multistart start or a profile grid
+        value), those states no longer match it. Each scenario block is
+        therefore solved with every theta fixed at its current value (for a
+        typical model this is a square solve), so that the full estimation
+        problem starts from states consistent with theta. Theta is then
+        returned to its previous fixed/free status.
+
+        A direct solve can fail when the new theta is far from the theta the
+        states were built with (e.g., a stiff ODE trajectory). In that case
+        theta is moved from the Experiment's values to the new values in
+        ``continuation_steps`` equal steps, each solve starting from the
+        previous one, for each number of steps in turn.
+
+        If no attempt terminates optimally, the block's variable values are
+        restored to what they were before and a warning is logged.
+
+        Parameters
+        ----------
+        model : ConcreteModel
+            Extensive form model from _create_scenario_blocks.
+
+        Returns
+        -------
+        termination : pyomo.opt.TerminationCondition or str
+            "optimal" if every block solved optimally, otherwise the
+            termination condition (or exception message) of the first block
+            that did not.
+        """
+        sol = SolverFactory('ipopt')
+        if self.solver_options is not None:
+            for key in self.solver_options:
+                sol.options[key] = self.solver_options[key]
+
+        # Number of equal theta steps tried in turn; 1 is a direct solve
+        continuation_steps = (1, 4, 16)
+        theta_names = list(model._parmest_theta_names)
+        experiment_theta = getattr(model, "_parmest_experiment_theta", {})
+
+        def _solve_block(block):
+            try:
+                results = sol.solve(block, tee=self.tee, load_solutions=False)
+            except Exception as exc:
+                return False, f"exception: {exc}"
+            # Load values only after an optimal solve, so a failed solve never
+            # overwrites the current point
+            if check_optimal_termination(results):
+                block.solutions.load_from(results)
+                return True, results.solver.termination_condition
+            return False, results.solver.termination_condition
+
+        worst = pyo.TerminationCondition.optimal
+        for i in model.scenario_indices:
+            block = model.exp_scenarios[i]
+            theta_vars = [
+                cuid.find_component_on(block) for cuid in model._parmest_theta_cuids
+            ]
+            was_fixed = [v.fixed for v in theta_vars]
+            target = [v.value for v in theta_vars]
+            origin = [
+                experiment_theta.get((i, name), value)
+                for name, value in zip(theta_names, target)
+            ]
+            block_vars = list(block.component_data_objects(pyo.Var, descend_into=True))
+            saved_values = [v.value for v in block_vars]
+            objectives = list(block.component_objects(pyo.Objective))
+
+            # Reuse the block's own objective so models with extra degrees of
+            # freedom are initialized at their best fit for this theta
+            for obj in objectives:
+                obj.activate()
+            results_ok = False
+            termination = None
+            try:
+                for n_steps in continuation_steps:
+                    if n_steps > 1 and origin == target:
+                        break
+                    # Each attempt starts from the Experiment's initialization
+                    for v, value in zip(block_vars, saved_values):
+                        v.set_value(value, skip_validation=True)
+                    for step in range(1, n_steps + 1):
+                        frac = step / n_steps
+                        for v, a, b in zip(theta_vars, origin, target):
+                            if a is None or b is None:
+                                v.fix(b)
+                            else:
+                                v.fix(a + frac * (b - a))
+                        results_ok, termination = _solve_block(block)
+                        if not results_ok:
+                            break
+                    if results_ok:
+                        break
+            finally:
+                for obj in objectives:
+                    obj.deactivate()
+                for v, value, fixed in zip(theta_vars, target, was_fixed):
+                    v.set_value(value)
+                    if not fixed:
+                        v.unfix()
+
+            if not results_ok:
+                for v, value in zip(block_vars, saved_values):
+                    v.set_value(value, skip_validation=True)
+                logger.info(
+                    f"State initialization of scenario {i} at the current theta "
+                    f"did not terminate optimally ({termination}); starting "
+                    "from the Experiment's initialization instead."
+                )
+                if worst == pyo.TerminationCondition.optimal:
+                    worst = termination
+
+        return worst
 
     def _generate_initial_theta(
         self,
@@ -2072,6 +2236,8 @@ class Estimator:
         fix_theta=False,
         multistart=False,
         fixed_theta_values=None,
+        initialize_states=False,
+        warm_start_model=None,
     ):
         """
         _Q_opt method for parameter estimation using an extensive form
@@ -2114,6 +2280,16 @@ class Estimator:
             thetas are estimated (used by profile_likelihood); see
             _create_scenario_blocks. If given, the solve is handled as with
             multistart=True. Default is None.
+        initialize_states : bool, optional
+            If True, initialize each scenario block's states at theta_vals
+            (see _initialize_scenario_states) before the estimation solve. The
+            termination of that step is stored in
+            ``self._initialization_termination``. Default is False.
+        warm_start_model : ConcreteModel, optional
+            Solved extensive form model for the same experiments. Its free
+            variable values (states and thetas) are copied into the new model
+            before the initialization and solve (see _copy_scenario_values).
+            Default is None.
 
         Returns
         -------
@@ -2159,6 +2335,15 @@ class Estimator:
             fixed_theta_values=fixed_theta_values,
         )
         expanded_theta_names = list(model._parmest_theta_names)
+
+        # Start from a previous solution (e.g., the neighboring profile value)
+        if warm_start_model is not None:
+            self._copy_scenario_values(warm_start_model, model)
+
+        # Make the states consistent with the starting theta
+        self._initialization_termination = None
+        if initialize_states:
+            self._initialization_termination = self._initialize_scenario_states(model)
 
         # Check solver and set options
         if solver == "k_aug":
@@ -2890,6 +3075,7 @@ class Estimator:
         user_supplied_vals=None,
         seed=None,
         file_name=None,
+        initialize_states=True,
     ):
         """
         Parameter estimation using all scenarios in the data, from multiple
@@ -2898,6 +3084,12 @@ class Estimator:
         Each start is solved as in theta_est. Every theta needs finite bounds.
         The best start is the optimal start with the smallest objective; its
         solution is kept on the Estimator (e.g., for cov_est).
+
+        By default, each start first solves every experiment with theta fixed
+        at the start values, so the model states (e.g., a discretized ODE
+        trajectory) are consistent with that start. Without this step every
+        start would begin from the states the Experiment class built for its
+        own theta values, and only theta would differ between starts.
 
         Parameters
         ----------
@@ -2917,13 +3109,20 @@ class Estimator:
         file_name: str, optional
             If given, write multistart_result to this CSV file. Default is
             None (not written).
+        initialize_states: bool, optional
+            If True, initialize the states of every experiment at each start's
+            theta values before solving (see above). If an experiment's
+            initialization does not solve optimally, that start uses the
+            Experiment's initialization and a warning is logged. Default is
+            True.
 
         Returns
         -------
         multistart_result: pd.DataFrame
             One row per start: starting and converged (``converged_<theta>``)
-            theta values, ``final_objective``, ``solver_termination`` and
-            ``solve_time`` (seconds).
+            theta values, ``final_objective``, ``solver_termination``,
+            ``initialization_termination`` (None if initialize_states is
+            False) and ``solve_time`` (seconds, including initialization).
         best_theta: dict or None
             Theta values of the best start. None if no start is optimal.
         best_obj: float
@@ -2956,15 +3155,22 @@ class Estimator:
             for name in theta_names:
                 theta_vals[name] = float(theta_starts.at[i, name])
             t0 = time.time()
+            self._initialization_termination = None
             try:
                 obj, theta_hat, termination = self._Q_opt(
-                    theta_vals=theta_vals, multistart=True
+                    theta_vals=theta_vals,
+                    multistart=True,
+                    initialize_states=initialize_states,
                 )
                 multistart_result.at[i, "solver_termination"] = str(termination)
             except Exception as exc:
                 logger.warning(f"Start {i} raised an exception: {exc}")
                 theta_hat = None
                 multistart_result.at[i, "solver_termination"] = f"exception: {exc}"
+            if self._initialization_termination is not None:
+                multistart_result.at[i, "initialization_termination"] = str(
+                    self._initialization_termination
+                )
             multistart_result.at[i, "solve_time"] = time.time() - t0
 
             # theta_hat is None unless the solve terminated optimally:
@@ -2978,6 +3184,19 @@ class Estimator:
                     best_obj = obj
                     best_theta = theta_hat
                     best_model = self.ef_instance
+
+        if initialize_states:
+            init_status = multistart_result["initialization_termination"]
+            n_init_failed = int(
+                ((init_status != "") & (init_status != "optimal")).sum()
+            )
+            if n_init_failed > 0:
+                logger.warning(
+                    f"State initialization did not terminate optimally for "
+                    f"{n_init_failed} of {len(theta_starts)} starts; those starts "
+                    "began from the Experiment's initialization (see the "
+                    "initialization_termination column)."
+                )
 
         if best_theta is None:
             logger.warning(
@@ -3156,6 +3375,7 @@ class Estimator:
         warmstart,
         max_consecutive_failures,
         return_theta_paths,
+        initialize_states=True,
     ):
         """
         Solve every grid value of each profiled theta (see profile_likelihood),
@@ -3190,11 +3410,14 @@ class Estimator:
                 branches = [grid_values]
 
             # Solution at the first value solved (closest to theta_hat),
-            # used to start the second side
+            # used to start the second side. With "neighbor", the solved model
+            # is kept too, so the next value starts from its states as well
             center_theta = theta_hat
+            center_model = None
             center_value = branches[0][0]
             for branch in branches:
                 previous_theta = center_theta
+                previous_model = center_model
                 consecutive_failures = 0
 
                 for value in branch:
@@ -3206,7 +3429,10 @@ class Estimator:
                     t0 = time.time()
                     try:
                         obj_val, theta_conv, term = self._Q_opt(
-                            theta_vals=init_theta, fixed_theta_values={pname: value}
+                            theta_vals=init_theta,
+                            fixed_theta_values={pname: value},
+                            initialize_states=initialize_states,
+                            warm_start_model=previous_model,
                         )
                         status = str(term)
                     except Exception as exc:
@@ -3219,8 +3445,10 @@ class Estimator:
                         consecutive_failures = 0
                         if warmstart == "neighbor":
                             previous_theta = theta_conv
+                            previous_model = self.ef_instance
                             if value == center_value:
                                 center_theta = theta_conv
+                                center_model = self.ef_instance
                         # Track the lowest objective to check the baseline
                         if best_obj is None or obj_val < best_obj:
                             best_obj = obj_val
@@ -3265,6 +3493,7 @@ class Estimator:
         max_consecutive_failures=None,
         return_theta_paths=True,
         max_rebaseline=0,
+        initialize_states=True,
     ):
         """
         Profile likelihood for one or more thetas, fixing each profiled theta
@@ -3306,8 +3535,10 @@ class Estimator:
         warmstart: str, optional
             "neighbor" solves the grid values outward from theta_hat, upward
             then downward, each starting from the last successful solution on
-            that side. "none" solves them in increasing order, each starting
-            from theta_hat. Default is "neighbor".
+            that side (its theta values and all its other variable values,
+            e.g., the states). "none" solves them in increasing order, each
+            starting from theta_hat and the Experiment's initialization.
+            Default is "neighbor".
         max_consecutive_failures: int, optional
             Stop a side of theta_hat ("neighbor") or a theta ("none") after
             this many consecutive failed solves. Default is None (no limit).
@@ -3318,6 +3549,12 @@ class Estimator:
             Maximum number of times the profiles are solved again from a new
             baseline, when a lower objective is found. Default is 0 (the
             baseline is updated, but the profiles are not solved again).
+        initialize_states: bool, optional
+            If True, before each grid value is solved, every experiment is
+            solved with all thetas fixed at the starting values (the profiled
+            theta at the grid value), so the states are consistent with them
+            (see theta_est_multistart). With "neighbor" this starts from the
+            previous solution, so the step is small. Default is True.
 
         Returns
         -------
@@ -3379,6 +3616,8 @@ class Estimator:
                 raise ValueError("max_consecutive_failures must be greater than zero.")
         if not isinstance(return_theta_paths, bool):
             raise TypeError("return_theta_paths must be a bool.")
+        if not isinstance(initialize_states, bool):
+            raise TypeError("initialize_states must be a bool.")
         if alphas is None:
             alphas = [0.95]
         if not isinstance(alphas, (list, tuple)) or len(alphas) == 0:
@@ -3475,6 +3714,7 @@ class Estimator:
                     warmstart=warmstart,
                     max_consecutive_failures=max_consecutive_failures,
                     return_theta_paths=return_theta_paths,
+                    initialize_states=initialize_states,
                 )
                 # Relative tolerance, so solver noise does not count as a
                 # lower objective

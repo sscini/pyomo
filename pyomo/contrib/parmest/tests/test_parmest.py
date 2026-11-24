@@ -2963,6 +2963,68 @@ class TestParmestMultistart(unittest.TestCase):
             places=8,
         )
 
+    @unittest.skipIf(not ipopt_available, "The 'ipopt' solver is not available")
+    def test_initialize_states_at_start_theta(self):
+        # Each Experiment builds y at its own theta (y = y_data); after the
+        # initialization y must be consistent with the start theta instead
+        pest = _build_estimator(_LINEAR_DATA)
+        model = pest._create_scenario_blocks(theta_vals={"theta": 5.0})
+        for i, (x, y) in enumerate(_LINEAR_DATA):
+            self.assertAlmostEqual(pyo.value(model.exp_scenarios[i].y), y)
+
+        termination = pest._initialize_scenario_states(model)
+
+        self.assertEqual(termination, pyo.TerminationCondition.optimal)
+        for i, (x, y) in enumerate(_LINEAR_DATA):
+            block = model.exp_scenarios[i]
+            self.assertAlmostEqual(pyo.value(block.y), 5.0 + x, places=6)
+            # theta keeps its value and is free again for the estimation
+            self.assertAlmostEqual(pyo.value(block.theta), 5.0)
+            self.assertFalse(block.theta.fixed)
+            self.assertFalse(block.Total_Cost_Objective.active)
+        self.assertTrue(model.Obj.active)
+
+    @unittest.skipIf(not ipopt_available, "The 'ipopt' solver is not available")
+    def test_initialize_states_failure_restores_values(self):
+        class BoundedOutputExperiment(LinearThetaExperiment):
+            def create_model(self):
+                super().create_model()
+                # y = theta + x cannot exceed 4, so theta = 9 is infeasible
+                self.model.y.setub(4.0)
+
+        pest = parmest.Estimator(
+            [BoundedOutputExperiment(x, y) for x, y in _LINEAR_DATA], obj_function="SSE"
+        )
+        model = pest._create_scenario_blocks(theta_vals={"theta": 9.0})
+
+        termination = pest._initialize_scenario_states(model)
+
+        self.assertNotEqual(termination, pyo.TerminationCondition.optimal)
+        for i, (x, y) in enumerate(_LINEAR_DATA):
+            block = model.exp_scenarios[i]
+            self.assertAlmostEqual(pyo.value(block.y), y)
+            self.assertAlmostEqual(pyo.value(block.theta), 9.0)
+            self.assertFalse(block.theta.fixed)
+
+    @unittest.skipIf(not ipopt_available, "The 'ipopt' solver is not available")
+    def test_multistart_records_initialization(self):
+        pest = _build_estimator(_LINEAR_DATA)
+        starts = pd.DataFrame({"theta": [-9.0, 9.0]})
+
+        result, _, _ = pest.theta_est_multistart(user_supplied_vals=starts)
+        self.assertEqual(list(result["initialization_termination"]), ["optimal"] * 2)
+
+        result_off, _, _ = pest.theta_est_multistart(
+            user_supplied_vals=starts, initialize_states=False
+        )
+        self.assertEqual(list(result_off["initialization_termination"]), [None] * 2)
+        # Both settings reach the same optimum on this convex problem
+        self.assertAlmostEqual(
+            result.loc[0, "converged_theta"],
+            result_off.loc[0, "converged_theta"],
+            places=6,
+        )
+
     def test_indexed_unknown_parameters_supported_in_sampling(self):
         pest = _build_indexed_theta_estimator(_LINEAR_DATA)
         theta_starts = pest._generate_initial_theta(seed=10, n_starts=3)
@@ -3090,6 +3152,7 @@ class TestParmestMultistart(unittest.TestCase):
             "converged_theta",
             "final_objective",
             "solver_termination",
+            "initialization_termination",
             "solve_time",
         ]
         self.assertEqual(list(table.columns), ["theta"] + result_columns)
@@ -3427,6 +3490,61 @@ class TestParmestProfileLikelihood(unittest.TestCase):
         )
 
     @unittest.skipIf(not ipopt_available, "The 'ipopt' solver is not available")
+    def test_copy_scenario_values_warm_starts_states(self):
+        pest = _build_two_theta_estimator()
+        # Solved model with theta_a fixed at 2.4 (theta_b = 5 - 2 * 2.4 = 0.2)
+        pest._Q_opt(
+            theta_vals={"theta_a": 2.4, "theta_b": 0.0},
+            fixed_theta_values={"theta_a": 2.4},
+        )
+        source = pest.ef_instance
+        # New model for the next grid value; its states are the Experiment's
+        target = pest._create_scenario_blocks(
+            theta_vals={"theta_a": 2.6, "theta_b": 0.2},
+            fixed_theta_values={"theta_a": 2.6},
+        )
+
+        pest._copy_scenario_values(source, target)
+
+        for i, x in enumerate([1.0, 2.0, 3.0]):
+            block = target.exp_scenarios[i]
+            # free states and thetas come from the previous solution
+            self.assertAlmostEqual(pyo.value(block.y), 2.4 * x + 0.2, places=6)
+            self.assertAlmostEqual(pyo.value(block.theta_b), 0.2, places=6)
+            # the fixed (profiled) theta keeps the new grid value
+            self.assertEqual(pyo.value(block.theta_a), 2.6)
+            self.assertTrue(block.theta_a.fixed)
+            self.assertAlmostEqual(target._parmest_experiment_theta[i, "theta_a"], 2.4)
+
+        # The initialization then makes the states consistent with 2.6
+        pest._initialize_scenario_states(target)
+        for i, x in enumerate([1.0, 2.0, 3.0]):
+            block = target.exp_scenarios[i]
+            self.assertAlmostEqual(pyo.value(block.y), 2.6 * x + 0.2, places=6)
+            self.assertFalse(block.theta_b.fixed)
+
+    @unittest.skipIf(not ipopt_available, "The 'ipopt' solver is not available")
+    def test_profile_initialize_states_same_profile(self):
+        kwargs = dict(
+            grid=[1.6, 2.0, 2.4],
+            theta_hat={"theta_a": 2.0, "theta_b": 1.0},
+            obj_hat=0.0,
+        )
+        for warmstart in ("neighbor", "none"):
+            prof_on, _, _, _ = _build_two_theta_estimator().profile_likelihood(
+                "theta_a", warmstart=warmstart, **kwargs
+            )
+            prof_off, _, _, _ = _build_two_theta_estimator().profile_likelihood(
+                "theta_a", warmstart=warmstart, initialize_states=False, **kwargs
+            )
+            np.testing.assert_allclose(
+                prof_on["obj"].to_numpy(), prof_off["obj"].to_numpy(), atol=1e-8
+            )
+            np.testing.assert_allclose(
+                prof_on["theta_b"].to_numpy(), prof_off["theta_b"].to_numpy(), atol=1e-6
+            )
+
+    @unittest.skipIf(not ipopt_available, "The 'ipopt' solver is not available")
     def test_profile_failure_recorded_continue(self):
         pest = _build_two_theta_estimator()
         # theta_a = 5.0 is outside the model bounds (0, 4), so that solve
@@ -3490,7 +3608,7 @@ class TestParmestProfileLikelihood(unittest.TestCase):
             n_grid=5,
             use_multistart_for_baseline=True,
             baseline_multistart_kwargs={
-                "n_restarts": 3,
+                "n_starts": 3,
                 "multistart_sampling_method": "uniform_random",
                 "seed": 7,
             },
