@@ -22,6 +22,7 @@ import pyomo.dae as dae
 
 from pyomo.common.dependencies import numpy as np, pandas as pd, scipy, matplotlib
 from pyomo.common.fileutils import this_file_dir
+from pyomo.common.tempfiles import TempfileManager
 from pyomo.contrib.parmest.experiment import Experiment
 from pyomo.contrib.pynumero.asl import AmplInterface
 
@@ -2387,6 +2388,35 @@ class TestParmestBlockEF(unittest.TestCase):
             ValueError, "Duplicate theta names are not allowed"
         ):
             pest.objective_at_theta(theta_values=duplicate_cols)
+
+
+@unittest.skipIf(
+    not parmest.parmest_available,
+    "Cannot test parmest: required dependencies are missing",
+)
+@unittest.skipIf(not ipopt_available, "The 'ipopt' solver is not available")
+@unittest.skipIf(not pynumero_ASL_available, "pynumero_ASL is not available")
+class TestCovEstKeepsSolverLog(unittest.TestCase):
+    def test_cov_est_does_not_overwrite_output_file(self):
+        exp_list = [
+            LinearThetaExperiment(x=x, y=y)
+            for x, y in [(1.0, 2.1), (2.0, 2.9), (3.0, 4.2)]
+        ]
+        with TempfileManager.new_context() as tempfile:
+            log = tempfile.create_tempfile(suffix=".log")
+            pest = parmest.Estimator(
+                exp_list, obj_function="SSE", solver_options={"output_file": log}
+            )
+            pest.theta_est()
+            with open(log) as f:
+                fit_log = f.read()
+            self.assertIn("EXIT: Optimal Solution Found", fit_log)
+            for method in ("finite_difference", "reduced_hessian"):
+                pest.cov_est(method=method)
+                with open(log) as f:
+                    self.assertEqual(f.read(), fit_log, msg=method)
+            # the solver options of the Estimator are not modified
+            self.assertEqual(pest.solver_options, {"output_file": log})
 
 
 @unittest.skipIf(

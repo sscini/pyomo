@@ -1669,6 +1669,18 @@ class Estimator:
         else:
             ref_model = self.ef_instance
 
+        # The covariance re-solves use the Estimator's solver options except
+        # "output_file": IPOPT overwrites that file on every solve, so passing
+        # it would replace the log of the fit (theta_est) with the log of the
+        # last covariance re-solve
+        cov_solver_options = None
+        if self.solver_options is not None:
+            cov_solver_options = {
+                key: val
+                for key, val in self.solver_options.items()
+                if key != "output_file"
+            }
+
         if method == CovarianceMethod.reduced_hessian.value:
             # compute the inverse reduced hessian to be used
             # in the "reduced_hessian" method
@@ -1680,7 +1692,7 @@ class Estimator:
                 inverse_reduced_hessian.inv_reduced_hessian_barrier(
                     self.ef_instance,
                     independent_variables=ind_vars,
-                    solver_options=self.solver_options,
+                    solver_options=cov_solver_options,
                     tee=self.tee,
                 )
             )
@@ -1811,7 +1823,7 @@ class Estimator:
                             prior_FIM=cov_prior_FIM,
                             regularization_weight=cov_regularization_weight,
                             estimated_var=measurement_var,
-                            solver_options=self.solver_options,
+                            solver_options=cov_solver_options,
                         )
                 elif all(item is not None for item in meas_error):
                     if cov_method == CovarianceMethod.reduced_hessian:
@@ -1838,7 +1850,7 @@ class Estimator:
                             tee=self.tee,
                             prior_FIM=cov_prior_FIM,
                             regularization_weight=cov_regularization_weight,
-                            solver_options=self.solver_options,
+                            solver_options=cov_solver_options,
                         )
 
                 else:
@@ -1883,7 +1895,7 @@ class Estimator:
                             step=step,
                             solver=solver,
                             tee=self.tee,
-                            solver_options=self.solver_options,
+                            solver_options=cov_solver_options,
                         )
                 else:
                     raise ValueError(
@@ -2027,6 +2039,9 @@ class Estimator:
         -------
         cov : pd.DataFrame
             Covariance matrix of the estimated parameters
+
+        The solves done here use the Estimator's solver_options, except
+        "output_file", so an IPOPT log written by theta_est is kept.
         """
         # check if the solver input is a string
         if not isinstance(solver, str):
