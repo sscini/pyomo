@@ -381,13 +381,17 @@ def _check_experiment_output_values(model):
     missing = [
         y_hat.name
         for y_hat, y in model.experiment_outputs.items()
-        if y is None or (isinstance(y, float) and np.isnan(y))
+        if _is_missing_value(y)
     ]
     if missing:
         raise ValueError(
             f"Experiment outputs have missing measured values (None or NaN): "
             f"{missing}. Remove the missing data points from the "
-            f'"experiment_outputs" suffix instead of passing missing values.'
+            f'"experiment_outputs" suffix instead of passing missing values. '
+            f"If the experiment has several outputs and removing a data point "
+            f"from one output only is rejected by validate_experiment_outputs "
+            f'(outputs that must share data points, e.g. with "SSE" and no '
+            f"measurement errors), remove the data point for all outputs."
         )
 
 
@@ -468,6 +472,22 @@ def _validate_labeled_model(model, theta_components, experiment_number):
             "exactly. Fix the experiment inputs, or label the extra quantities "
             "as unknown parameters."
         )
+
+
+def _is_missing_value(value):
+    """
+    True if a measured value is missing: None, or any scalar that pandas
+    treats as missing (float or float32 NaN, pd.NA, NaT). Checking only
+    Python floats let float32 NaN reach the solver and made pd.NA raise a
+    bare TypeError.
+    """
+    if value is None:
+        return True
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        # not a scalar (pd.isna returns an array): not a missing value
+        return False
 
 
 def _get_labeled_model(experiment):
