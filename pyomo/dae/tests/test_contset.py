@@ -271,6 +271,50 @@ class TestContinuousSet(unittest.TestCase):
         # i = m.time.find_nearest_index(2.075)
         # self.assertEqual(i, 7)
 
+    def _discretized_decay_model(self, add_before=()):
+        # dc/dt = -2 c on [0, 1], c(0) = 1; exact solution exp(-2 t)
+        from pyomo.environ import Var, Constraint, TransformationFactory
+        from pyomo.dae import DerivativeVar
+
+        m = ConcreteModel()
+        m.t = ContinuousSet(bounds=(0, 1))
+        m.c = Var(m.t, initialize=1.0)
+        m.dc = DerivativeVar(m.c, wrt=m.t)
+        m.ode = Constraint(
+            m.t, rule=lambda m, t: Constraint.Skip if t == 0 else m.dc[t] == -2 * m.c[t]
+        )
+        m.c[0].fix(1.0)
+        for t in add_before:
+            m.t.add(t)
+        TransformationFactory('dae.collocation').apply_to(
+            m, wrt=m.t, nfe=5, ncp=3, scheme='LAGRANGE-RADAU'
+        )
+        return m
+
+    def test_add_after_discretization(self):
+        m = self._discretized_decay_model()
+        points = list(m.t)
+        # A new point would index a variable that no equation constrains
+        with self.assertRaisesRegex(
+            ValueError, "Cannot add the point 0.33 to ContinuousSet 't'"
+        ):
+            m.t.add(0.33)
+        self.assertEqual(list(m.t), points)
+        with self.assertRaisesRegex(ValueError, "already been discretized"):
+            m.t.update([0.33])
+        self.assertEqual(list(m.t), points)
+        # Points already in the set can still be "added" (no change)
+        self.assertEqual(m.t.add(points[1]), 0)
+        self.assertEqual(list(m.t), points)
+
+    def test_add_before_discretization(self):
+        # The supported route: the point is added before the transformation,
+        # so it gets collocation equations like every other point
+        m = self._discretized_decay_model(add_before=[0.33])
+        self.assertIn(0.33, m.t)
+        self.assertIn(0.33, m.ode)
+        self.assertIn(0.33, m.dc_disc_eq)
+
 
 class TestIO(unittest.TestCase):
     def setUp(self):
