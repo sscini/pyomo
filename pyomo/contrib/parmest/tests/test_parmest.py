@@ -3064,6 +3064,50 @@ class _InitRecordingEstimator(parmest.Estimator):
         return super()._Q_opt(*args, **kwargs)
 
 
+class SlowDecayExperiment(Experiment):
+    # y_i = A exp(-k t_i) with k ~ 1.5e-6 and t up to 1e5: k is much smaller
+    # than IPOPT's default bound_push (0.01) from its zero lower bound, and
+    # for k >= 0.01 every y is ~0, a plateau of the objective
+    T = np.linspace(1e4, 1e5, 10)
+    Y = 1.0 * np.exp(-1.5e-6 * T) + np.random.default_rng(3).normal(0, 0.005, 10)
+    SIGMA = 0.005
+
+    def __init__(self, k_init):
+        self.k_init = k_init
+
+    def get_labeled_model(self):
+        m = pyo.ConcreteModel()
+        m.A = pyo.Var(initialize=1.0, bounds=(0.1, 10.0))
+        m.k = pyo.Var(initialize=self.k_init, bounds=(0.0, 5.0))
+        m.I = pyo.RangeSet(0, len(self.T) - 1)
+        m.y = pyo.Var(m.I, initialize=0.9)
+        m.c = pyo.Constraint(
+            m.I, rule=lambda m, i: m.y[i] == m.A * pyo.exp(-m.k * self.T[i])
+        )
+        m.experiment_outputs = pyo.Suffix(direction=pyo.Suffix.LOCAL)
+        m.experiment_outputs.update((m.y[i], float(self.Y[i])) for i in m.I)
+        m.unknown_parameters = pyo.Suffix(direction=pyo.Suffix.LOCAL)
+        m.unknown_parameters.update((v, pyo.ComponentUID(v)) for v in (m.A, m.k))
+        m.measurement_error = pyo.Suffix(direction=pyo.Suffix.LOCAL)
+        m.measurement_error.update((m.y[i], self.SIGMA) for i in m.I)
+        return m
+
+    @classmethod
+    def profile_obj(cls, A):
+        # independent profile: 0.5 * chi^2 minimized over k by scipy
+        def obj(log_k):
+            r = (cls.Y - A * np.exp(-np.exp(log_k) * cls.T)) / cls.SIGMA
+            return 0.5 * np.sum(r**2)
+
+        res = scipy.optimize.minimize_scalar(
+            obj,
+            bounds=(np.log(1e-9), np.log(1e-4)),
+            method="bounded",
+            options={"xatol": 1e-10},
+        )
+        return res.fun
+
+
 def _build_two_theta_estimator(
     estimator_class=parmest.Estimator, obj_function="SSE", **kwargs
 ):
@@ -3271,6 +3315,66 @@ class TestParmestProfileLikelihood(unittest.TestCase):
         self.assertTrue(intervals[["lower", "upper"]].isna().all().all())
         self.assertFalse(intervals["lower_bounded"].any())
         self.assertFalse(intervals["upper_bounded"].any())
+
+    @unittest.skipIf(not ipopt_available, "The 'ipopt' solver is not available")
+    def test_profile_keeps_small_theta_warm_start(self):
+        # theta_hat from a fit that keeps k's start (small bound_push)
+        fit = parmest.Estimator(
+            [SlowDecayExperiment(1.5e-6)],
+            obj_function="SSE_weighted",
+            solver_options={"bound_push": 1e-10, "bound_frac": 1e-10},
+        )
+        obj_hat, theta_hat = fit.theta_est()
+        self.assertLess(theta_hat["k"], 1e-5)
+
+        # the profile with default solver options must stay in that basin
+        pest = parmest.Estimator(
+            [SlowDecayExperiment(1.5e-6)], obj_function="SSE_weighted"
+        )
+        grid = [0.98, 0.99, 1.01, 1.02]
+        with LoggingIntercept(
+            module="pyomo.contrib.parmest", level=logging.WARNING
+        ) as LOG:
+            prof, intervals, _, _ = pest.profile_likelihood(
+                "A", grid=grid, theta_hat=dict(theta_hat), obj_hat=obj_hat
+            )
+        self.assertNotIn("is not valid", LOG.getvalue())
+        self.assertIsNone(pest.solver_options)
+        # lr_stat at theta_hat is 0 (S = 1: lr_stat = 2 (obj - obj_hat))
+        center = prof.loc["A"].index[
+            np.argmin(np.abs(prof.loc["A"].index - theta_hat["A"]))
+        ]
+        self.assertAlmostEqual(prof.loc[("A", center), "lr_stat"], 0.0, places=4)
+        # each row equals the independently minimized profile objective
+        for a in grid:
+            self.assertAlmostEqual(
+                prof.loc[("A", a), "obj"] / SlowDecayExperiment.profile_obj(a),
+                1.0,
+                places=5,
+            )
+
+    @unittest.skipIf(not ipopt_available, "The 'ipopt' solver is not available")
+    def test_profile_invalid_center_row_warns(self):
+        # A user who forces IPOPT's default bound_push gets the plateau
+        # again; the row at theta_hat then shows the profile is not valid
+        fit = parmest.Estimator(
+            [SlowDecayExperiment(1.5e-6)],
+            obj_function="SSE_weighted",
+            solver_options={"bound_push": 1e-10, "bound_frac": 1e-10},
+        )
+        obj_hat, theta_hat = fit.theta_est()
+        pest = parmest.Estimator(
+            [SlowDecayExperiment(1.5e-6)],
+            obj_function="SSE_weighted",
+            solver_options={"bound_push": 0.01, "bound_frac": 0.01},
+        )
+        with LoggingIntercept(
+            module="pyomo.contrib.parmest", level=logging.WARNING
+        ) as LOG:
+            pest.profile_likelihood(
+                "A", grid=[0.99, 1.01], theta_hat=dict(theta_hat), obj_hat=obj_hat
+            )
+        self.assertIn("so the profile of 'A' is not valid", LOG.getvalue())
 
     def test_profile_auto_grid_from_bounds(self):
         pest = _build_two_theta_estimator()

@@ -3199,7 +3199,9 @@ class Estimator:
             that side (its theta values and all its other variable values,
             e.g., the states). "none" solves them in increasing order, each
             starting from theta_hat and the Experiment's initialization.
-            Default is "neighbor".
+            Default is "neighbor". The profile solves use IPOPT's
+            bound_push and bound_frac of 1e-10 unless solver_options sets
+            them, so a warm start near a bound is kept.
         max_consecutive_failures: int, optional
             Stop a side of theta_hat ("neighbor") or a theta ("none") after
             this many consecutive failed solves. Default is None (no limit).
@@ -3364,6 +3366,21 @@ class Estimator:
         # Profile solves overwrite the estimate; restore it afterwards (e.g.,
         # for cov_est)
         prior_state = self._save_estimation_state()
+        # Every profile solve starts from a converged point (theta_hat or the
+        # neighboring solution). IPOPT first moves each variable at least
+        # bound_push * max(1, |bound|) (and bound_frac * (ub - lb)) away from
+        # its bounds (Waechter & Biegler 2006, sec. 3.6), 0.01 by default. A
+        # theta whose value is below that distance from its bound (e.g. a rate
+        # constant of 1.5e-4 with a zero lower bound) was moved far outside
+        # its basin, often onto a plateau where the solve still terminated
+        # "optimal": every row of the profile, including theta_hat itself,
+        # was then invalid. Unless the user set them, both are made small for
+        # the profile solves so that the warm start is kept.
+        prior_solver_options = self.solver_options
+        profile_solver_options = dict(prior_solver_options or {})
+        profile_solver_options.setdefault("bound_push", 1e-10)
+        profile_solver_options.setdefault("bound_frac", 1e-10)
+        self.solver_options = profile_solver_options
         try:
             # Solve the profiles; a lower objective becomes the baseline, and
             # the profiles are solved again up to max_rebaseline times
@@ -3403,6 +3420,7 @@ class Estimator:
                 n_rebaseline += 1
         finally:
             self._restore_estimation_state(prior_state)
+            self.solver_options = prior_solver_options
 
         # Every grid has at least the theta_hat value, so rows is not empty
         profiles = pd.DataFrame(rows)
@@ -3417,6 +3435,28 @@ class Estimator:
         for a in alphas:
             position += 1
             profiles.insert(position, a, profiles["lr_stat"] < thresholds[a])
+
+        # The row at theta_hat re-solves the estimation problem from its own
+        # solution, so it must reproduce obj_hat (lr_stat = 0) up to the solver
+        # tolerance. If it does not, the profile solves did not stay in the
+        # estimate's basin and the profile of that theta is not valid.
+        for pname in profiled_theta_list:
+            prof = profiles.loc[pname]
+            center = prof.index[
+                np.argmin(np.abs(prof.index.to_numpy(dtype=float) - theta_hat[pname]))
+            ]
+            center_obj = prof.loc[center, "obj"]
+            if not np.isfinite(center_obj) or center_obj > obj_hat + 1e-6 * max(
+                1.0, abs(obj_hat)
+            ):
+                logger.warning(
+                    f"profile_likelihood: the solve at theta_hat for "
+                    f"'{pname}' ({center}) gave the objective {center_obj}, "
+                    f"not the baseline {obj_hat}, so the profile of '{pname}' "
+                    f"is not valid (the solves left the estimate's basin). Try "
+                    f"other solver options (e.g. bound_push, bound_frac), a "
+                    f"reparameterization (e.g. log theta), or another baseline."
+                )
 
         intervals = self._profile_intervals(
             profiles, profiled_theta_list, theta_hat, thresholds
