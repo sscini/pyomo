@@ -68,6 +68,8 @@ from pyomo.opt.results.solver import (
     check_optimal_termination,
 )
 from pyomo.common.flags import NOTSET
+from pyomo.common.collections import ComponentSet
+from pyomo.core.expr.visitor import identify_variables
 
 from pyomo.contrib.sensitivity_toolbox.sens import get_dsdp
 
@@ -386,6 +388,85 @@ def _check_experiment_output_values(model):
             f"Experiment outputs have missing measured values (None or NaN): "
             f"{missing}. Remove the missing data points from the "
             f'"experiment_outputs" suffix instead of passing missing values.'
+        )
+
+
+def _validate_labeled_model(model, theta_components, experiment_number):
+    """
+    Check the labels of one experiment's model.
+
+    Raises a ValueError for an unknown parameter that ParmEst cannot
+    estimate: an immutable Param is a constant in every expression, so
+    theta_est would silently return its value (and cov_est fail).
+
+    Logs a warning, without changing anything, when:
+    - with the unknown parameters fixed, the model has more free variables
+      than equality constraints (and no inequality constraints), so ParmEst
+      would also choose those extra degrees of freedom (e.g. an experiment
+      input left unfixed) for each experiment, usually fitting the data
+      exactly;
+    - a variable labeled in "experiment_inputs" is not fixed;
+    - a variable labeled in "experiment_outputs" is fixed, so its residual
+      is a constant.
+    """
+    for theta in theta_components:
+        if isinstance(theta, pyo.Param) or getattr(theta, "ctype", None) is pyo.Param:
+            if not theta.parent_component().mutable:
+                raise ValueError(
+                    f"Unknown parameter '{theta.name}' of experiment "
+                    f"{experiment_number} is an immutable Param, so it is a "
+                    "constant in the model and cannot be estimated. Declare "
+                    "it as a Var (recommended) or a mutable Param."
+                )
+
+    prefix = f"Experiment {experiment_number}"
+    inputs = getattr(model, "experiment_inputs", None)
+    if inputs is not None:
+        free_inputs = [
+            v.name
+            for comp in inputs
+            for v in (comp.values() if comp.is_indexed() else [comp])
+            if getattr(v, "ctype", None) is pyo.Var and not v.fixed
+        ]
+        if free_inputs:
+            logger.warning(
+                f"{prefix}: experiment_inputs that are not fixed: "
+                f"{free_inputs[:5]}. Inputs are usually fixed at their "
+                "measured values."
+            )
+    fixed_outputs = [
+        v.name
+        for v in model.experiment_outputs
+        if getattr(v, "ctype", None) is pyo.Var and v.fixed
+    ]
+    if fixed_outputs:
+        logger.warning(
+            f"{prefix}: experiment_outputs that are fixed: {fixed_outputs[:5]}. "
+            "The residual of a fixed output does not depend on the unknown "
+            "parameters."
+        )
+
+    # degrees of freedom with the unknown parameters fixed
+    theta_set = ComponentSet(theta_components)
+    free_vars = ComponentSet()
+    n_equalities = 0
+    for con in model.component_data_objects(pyo.Constraint, active=True):
+        if not con.equality:
+            # inequalities: the count says nothing about the degrees of freedom
+            return
+        n_equalities += 1
+        for v in identify_variables(con.body, include_fixed=False):
+            if v not in theta_set:
+                free_vars.add(v)
+    if len(free_vars) > n_equalities:
+        logger.warning(
+            f"{prefix}: with the unknown parameters fixed, the model has "
+            f"{len(free_vars)} free variables and {n_equalities} equality "
+            f"constraints, so {len(free_vars) - n_equalities} degree(s) of "
+            "freedom besides the unknown parameters. ParmEst will choose them "
+            "too, separately for each experiment, which usually fits the data "
+            "exactly. Fix the experiment inputs, or label the extra quantities "
+            "as unknown parameters."
         )
 
 
@@ -1602,17 +1683,48 @@ class Estimator:
         # TODO: delete this when the deprecated interface is removed
         self.pest_deprecated = None
 
-        # TODO This might not be needed here.
-        # We could collect the union (or intersect?) of thetas when the models are built
+        # Every experiment must label the same unknown parameters: the
+        # extensive form takes them from the first experiment, so a parameter
+        # missing in a later experiment failed only when the model was built,
+        # and an extra one was silently left as a free variable of that
+        # experiment alone.
         theta_names = []
-        for experiment in self.exp_list:
+        first_theta_names = None
+        for i, experiment in enumerate(self.exp_list):
             model = _get_labeled_model(experiment)
-            _, expanded_theta_names, _ = _expanded_unknown_parameter_info(model)
+            theta_components, expanded_theta_names, _ = (
+                _expanded_unknown_parameter_info(model)
+            )
+            _validate_labeled_model(model, theta_components, i)
+            if first_theta_names is None:
+                first_theta_names = expanded_theta_names
+            elif set(expanded_theta_names) != set(first_theta_names):
+                missing = sorted(set(first_theta_names) - set(expanded_theta_names))
+                extra = sorted(set(expanded_theta_names) - set(first_theta_names))
+                raise ValueError(
+                    f"Every experiment must label the same unknown parameters. "
+                    f"Experiment {i} differs from experiment 0: missing "
+                    f"{missing}, extra {extra}."
+                )
             theta_names.extend(expanded_theta_names)
         # Utilize list(dict.fromkeys(theta_names)) to preserve parameter
         # order compared with list(set(theta_names)), which had
         # nondeterministic ordering of parameters
         self.estimator_theta_names = list(dict.fromkeys(theta_names))
+
+        # A prior that matches no unknown parameter adds no regularization at
+        # all (the penalty is 0), although regularization was requested
+        if self.regularization == RegularizationType.L2:
+            matched = [p for p in self.prior_FIM.columns if p in theta_names]
+            if not matched:
+                raise ValueError(
+                    "regularization='L2' was requested, but no label of "
+                    f"prior_FIM ({list(self.prior_FIM.columns)}) is an unknown "
+                    f"parameter ({self.estimator_theta_names}), so the prior "
+                    "would have no effect. Label the prior with the unknown "
+                    "parameter names (reparameterize if the prior is on a "
+                    "derived quantity)."
+                )
 
         self._second_stage_cost_exp = "SecondStageCost"
         # boolean to indicate if model is initialized using a square solve
