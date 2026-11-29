@@ -1517,6 +1517,43 @@ class TestIncludeInequality(unittest.TestCase):
         igraph = IncidenceGraphInterface(m, include_inequality=True)
         self.assertEqual(igraph.incidence_matrix.shape, (12, 8))
 
+    def make_model_with_ranged_equality(self):
+        # Square system: two variables, two equality constraints. The second
+        # equality is written as a ranged constraint with equal bounds.
+        m = pyo.ConcreteModel()
+        m.x = pyo.Var(initialize=1.0)
+        m.y = pyo.Var(initialize=2.0)
+        m.eq = pyo.Constraint(expr=m.x + m.y == 3)
+        m.ranged_eq = pyo.Constraint(expr=(0, m.y - 2 * m.x, 0))
+        m.ineq = pyo.Constraint(expr=m.x >= 0)
+        return m
+
+    def test_dont_include_inequality_ranged_equality(self):
+        m = self.make_model_with_ranged_equality()
+        self.assertTrue(m.ranged_eq.equality)
+        igraph = IncidenceGraphInterface(m, include_inequality=False)
+        # Both equalities (including the ranged one) are kept; the
+        # inequality is dropped
+        self.assertEqual(igraph.incidence_matrix.shape, (2, 2))
+        self.assertEqual(
+            ComponentSet(igraph.constraints), ComponentSet([m.eq, m.ranged_eq])
+        )
+        # The system is square and structurally nonsingular, so no variable
+        # or constraint is left unmatched
+        var_dmp, con_dmp = igraph.dulmage_mendelsohn()
+        self.assertEqual(len(var_dmp.unmatched), 0)
+        self.assertEqual(len(con_dmp.unmatched), 0)
+
+    @unittest.skipUnless(asl_available, "pynumero_ASL is not available")
+    def test_dont_include_inequality_ranged_equality_nlp(self):
+        # The PyomoNLP path classifies constraints with the NL writer, which
+        # treats equal bounds as an equality; the Block path must agree
+        m = self.make_model_with_ranged_equality()
+        m._obj = pyo.Objective(expr=0)
+        nlp = PyomoNLP(m)
+        igraph = IncidenceGraphInterface(nlp, include_inequality=False)
+        self.assertEqual(igraph.incidence_matrix.shape, (2, 2))
+
     @unittest.skipUnless(asl_available, "pynumero_ASL is not available")
     def test_dont_include_inequality_nlp(self):
         m = self.make_model_with_inequalities()

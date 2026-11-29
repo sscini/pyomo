@@ -17,7 +17,6 @@ from pyomo.core.base.block import BlockData
 from pyomo.core.base.var import Var
 from pyomo.core.base.constraint import Constraint
 from pyomo.core.base.objective import Objective
-from pyomo.core.expr import EqualityExpression
 from pyomo.util.subsystems import create_subsystem_block
 from pyomo.common.collections import ComponentSet, ComponentMap
 from pyomo.common.dependencies import (
@@ -258,8 +257,10 @@ class IncidenceGraphInterface:
         Whether to include fixed variables in the incidence graph. Cannot
         be set to ``False`` if ``model`` is a PyomoNLP.
     include_inequality: Bool, default ``True``
-        Whether to include inequality constraints (those whose expressions
-        are not instances of ``EqualityExpression``) in the incidence graph.
+        Whether to include inequality constraints (those whose ``equality``
+        attribute is ``False``) in the incidence graph. A ranged constraint
+        whose lower and upper bounds are equal, e.g. ``(0, x - y, 0)``, is an
+        equality constraint.
         If a PyomoNLP is provided, setting to ``False`` uses the
         ``evaluate_jacobian_eq`` method instead of ``evaluate_jacobian``
         rather than checking constraint expression types.
@@ -281,7 +282,7 @@ class IncidenceGraphInterface:
             self._constraints = [
                 con
                 for con in model.component_data_objects(Constraint, active=active)
-                if include_inequality or isinstance(con.expr, EqualityExpression)
+                if include_inequality or con.equality
             ]
             self._variables = list(
                 _generate_variables_in_constraints(self._constraints, **self._config)
@@ -313,7 +314,7 @@ class IncidenceGraphInterface:
             self._constraints = [
                 con
                 for con in nlp.get_pyomo_constraints()
-                if include_inequality or isinstance(con.expr, EqualityExpression)
+                if include_inequality or con.equality
             ]
             self._var_index_map = ComponentMap(
                 (var, idx) for idx, var in enumerate(self._variables)
