@@ -1815,12 +1815,34 @@ class Estimator:
                         )
                 elif all(item is not None for item in meas_error):
                     if cov_method == CovarianceMethod.reduced_hessian:
+                        # The "SSE" objective is unweighted, so its reduced
+                        # hessian is (J^T J) / S. Scaling its inverse by sigma^2
+                        # gives the covariance sigma^2 (J^T J)^-1 only when every
+                        # measurement has the same sigma. With unequal sigmas
+                        # the covariance of the unweighted estimate is the
+                        # sandwich (J^T J)^-1 J^T Sigma J (J^T J)^-1, which
+                        # needs J; using one sigma for all outputs (as this
+                        # code did with meas_error[0]) is wrong.
+                        all_sigmas = self._all_measurement_errors()
+                        if any(sig != all_sigmas[0] for sig in all_sigmas):
+                            raise ValueError(
+                                "The 'reduced_hessian' covariance with the "
+                                "'SSE' objective requires the same measurement "
+                                "error for every output and experiment, but "
+                                f"the supplied values range from "
+                                f"{min(all_sigmas)} to {max(all_sigmas)}. The "
+                                "'SSE' objective does not weight the residuals "
+                                "by them. Use obj_function='SSE_weighted' to "
+                                "weight each residual by its measurement error "
+                                "(the covariance is then (J^T W J)^-1, "
+                                "W = diag(1/sigma^2))."
+                            )
                         # in the "reduced_hessian" method, the measurement error
                         # variance must be scaled by the probability constant that
                         # was applied to the objective function when computing
                         # the inverse of the reduced hessian.
                         cov = (
-                            meas_error[0] ** 2 / self.obj_probability_constant
+                            all_sigmas[0] ** 2 / self.obj_probability_constant
                         ) * self.inv_red_hes
                         cov = pd.DataFrame(
                             cov,
@@ -2006,6 +2028,18 @@ class Estimator:
             )
 
         return self._Q_opt(solver=solver, return_values=return_values, bootlist=None)
+
+    def _all_measurement_errors(self):
+        """
+        The measurement error of every experiment output of every scenario
+        block in the extensive form model (a list of floats or None)
+        """
+        sigmas = []
+        for block in self.ef_instance.exp_scenarios.values():
+            sigmas.extend(
+                block.measurement_error[y_hat] for y_hat in block.experiment_outputs
+            )
+        return sigmas
 
     def cov_est(self, method="finite_difference", solver="ipopt", step=1e-3):
         """

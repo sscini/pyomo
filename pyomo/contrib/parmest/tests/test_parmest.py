@@ -2186,6 +2186,37 @@ class IndexedOutputExperiment(Experiment):
         return self.model
 
 
+class KnownSigmaLinearExperiment(Experiment):
+    # y = theta + x and z = 2 * theta + x, with known measurement errors
+    def __init__(self, x, y, z, sigma_y, sigma_z):
+        self.x, self.y, self.z = float(x), float(y), float(z)
+        self.sigma_y, self.sigma_z = sigma_y, sigma_z
+        self.model = None
+
+    def create_model(self):
+        m = pyo.ConcreteModel()
+        m.theta = pyo.Var(initialize=0.0, bounds=(-10.0, 10.0))
+        m.y = pyo.Var(initialize=self.y)
+        m.z = pyo.Var(initialize=self.z)
+        m.y_link = pyo.Constraint(expr=m.y == m.theta + self.x)
+        m.z_link = pyo.Constraint(expr=m.z == 2.0 * m.theta + self.x)
+        self.model = m
+
+    def label_model(self):
+        m = self.model
+        m.experiment_outputs = pyo.Suffix(direction=pyo.Suffix.LOCAL)
+        m.experiment_outputs.update([(m.y, self.y), (m.z, self.z)])
+        m.unknown_parameters = pyo.Suffix(direction=pyo.Suffix.LOCAL)
+        m.unknown_parameters.update([(m.theta, pyo.ComponentUID(m.theta))])
+        m.measurement_error = pyo.Suffix(direction=pyo.Suffix.LOCAL)
+        m.measurement_error.update([(m.y, self.sigma_y), (m.z, self.sigma_z)])
+
+    def get_labeled_model(self):
+        self.create_model()
+        self.label_model()
+        return self.model
+
+
 def _build_estimator(data, include_second_output=False):
     exp_list = [
         LinearThetaExperiment(x=x, y=y, include_second_output=include_second_output)
@@ -2387,6 +2418,72 @@ class TestParmestBlockEF(unittest.TestCase):
             ValueError, "Duplicate theta names are not allowed"
         ):
             pest.objective_at_theta(theta_values=duplicate_cols)
+
+
+@unittest.skipIf(
+    not parmest.parmest_available,
+    "Cannot test parmest: required dependencies are missing",
+)
+@unittest.skipIf(not ipopt_available, "The 'ipopt' solver is not available")
+@unittest.skipIf(not pynumero_ASL_available, "pynumero_ASL is not available")
+class TestCovarianceKnownSigma(unittest.TestCase):
+    # Linear in theta: residuals r_i = b_i - J_i theta with J = [1, 2] per
+    # experiment and b = [y - x, z - x]. All covariances below are exact.
+    DATA = [(1.0, 2.1, 3.2), (2.0, 2.9, 4.1), (3.0, 4.2, 4.9)]
+
+    def _exp_list(self, sigma_y, sigma_z):
+        return [
+            KnownSigmaLinearExperiment(x, y, z, sigma_y, sigma_z)
+            for x, y, z in self.DATA
+        ]
+
+    def _J_w(self, sigma_y, sigma_z):
+        J = np.array([1.0, 2.0] * len(self.DATA))
+        w = np.array([1 / sigma_y**2, 1 / sigma_z**2] * len(self.DATA))
+        return J, w
+
+    def test_sse_reduced_hessian_unequal_sigma_raises(self):
+        pest = parmest.Estimator(self._exp_list(0.1, 0.5), obj_function="SSE")
+        pest.theta_est()
+        with self.assertRaisesRegex(
+            ValueError, "requires the same measurement error for every output"
+        ):
+            pest.cov_est(method="reduced_hessian")
+
+    def test_sse_reduced_hessian_unequal_sigma_across_experiments_raises(self):
+        # every experiment has one sigma, but they differ between experiments
+        exp_list = [
+            KnownSigmaLinearExperiment(x, y, z, sig, sig)
+            for (x, y, z), sig in zip(self.DATA, (0.1, 0.1, 0.5))
+        ]
+        pest = parmest.Estimator(exp_list, obj_function="SSE")
+        pest.theta_est()
+        with self.assertRaisesRegex(ValueError, "range from 0.1 to 0.5"):
+            pest.cov_est(method="reduced_hessian")
+
+    def test_sse_reduced_hessian_equal_sigma(self):
+        # one sigma for every residual: cov = sigma^2 (J^T J)^-1
+        pest = parmest.Estimator(self._exp_list(0.2, 0.2), obj_function="SSE")
+        pest.theta_est()
+        cov = pest.cov_est(method="reduced_hessian")
+        J, _ = self._J_w(0.2, 0.2)
+        self.assertAlmostEqual(
+            cov.loc["theta", "theta"] / (0.2**2 / (J @ J)), 1.0, places=6
+        )
+
+    def test_sse_weighted_unequal_sigma_both_methods(self):
+        # the weighted objective: cov = (J^T W J)^-1, W = diag(1/sigma^2)
+        J, w = self._J_w(0.1, 0.5)
+        expected = 1.0 / (J @ (w * J))
+        for method in ("reduced_hessian", "finite_difference"):
+            pest = parmest.Estimator(
+                self._exp_list(0.1, 0.5), obj_function="SSE_weighted"
+            )
+            pest.theta_est()
+            cov = pest.cov_est(method=method)
+            self.assertAlmostEqual(
+                cov.loc["theta", "theta"] / expected, 1.0, places=6, msg=method
+            )
 
 
 @unittest.skipIf(
