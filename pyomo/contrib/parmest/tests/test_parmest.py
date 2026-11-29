@@ -2390,6 +2390,37 @@ def _build_indexed_theta_estimator(data):
     return parmest.Estimator(exp_list, obj_function="SSE")
 
 
+class InterceptBoundExperiment(Experiment):
+    # y = a + b * x, sigma known; a has a lower bound
+    def __init__(self, x, y, a_lower, sigma=0.1):
+        self.x, self.y, self.a_lower, self.sigma = float(x), float(y), a_lower, sigma
+        self.model = None
+
+    def create_model(self):
+        m = pyo.ConcreteModel()
+        m.a = pyo.Var(initialize=1.0, bounds=(self.a_lower, 10.0))
+        m.b = pyo.Var(initialize=1.0, bounds=(-10.0, 10.0))
+        m.y = pyo.Var(initialize=self.y)
+        m.y_link = pyo.Constraint(expr=m.y == m.a + m.b * self.x)
+        self.model = m
+
+    def label_model(self):
+        m = self.model
+        m.experiment_outputs = pyo.Suffix(direction=pyo.Suffix.LOCAL)
+        m.experiment_outputs.update([(m.y, self.y)])
+        m.unknown_parameters = pyo.Suffix(direction=pyo.Suffix.LOCAL)
+        m.unknown_parameters.update(
+            [(m.a, pyo.ComponentUID(m.a)), (m.b, pyo.ComponentUID(m.b))]
+        )
+        m.measurement_error = pyo.Suffix(direction=pyo.Suffix.LOCAL)
+        m.measurement_error.update([(m.y, self.sigma)])
+
+    def get_labeled_model(self):
+        self.create_model()
+        self.label_model()
+        return self.model
+
+
 def _build_bounded_estimator(data):
     exp_list = [BoundedLinearThetaExperiment(x=x, y=y) for x, y in data]
 
@@ -2881,6 +2912,54 @@ class TestCovarianceKnownSigma(unittest.TestCase):
             self.assertAlmostEqual(
                 cov.loc["theta", "theta"] / expected, 1.0, places=6, msg=method
             )
+
+
+@unittest.skipIf(
+    not parmest.parmest_available,
+    "Cannot test parmest: required dependencies are missing",
+)
+@unittest.skipIf(not ipopt_available, "The 'ipopt' solver is not available")
+@unittest.skipIf(not pynumero_ASL_available, "pynumero_ASL is not available")
+class TestCovarianceAtBound(unittest.TestCase):
+    # The data follow y = -0.5 + x, so the least-squares intercept is -0.5,
+    # and with a >= 0 the estimate sits on the bound a = 0
+    XY = [(1.0, 0.5), (2.0, 1.5), (3.0, 2.5), (4.0, 3.5)]
+
+    def _estimator(self, a_lower):
+        exp_list = [InterceptBoundExperiment(x, y, a_lower) for x, y in self.XY]
+        pest = parmest.Estimator(exp_list, obj_function="SSE_weighted")
+        pest.theta_est()
+        return pest
+
+    def test_cov_est_theta_at_bound_raises(self):
+        pest = self._estimator(a_lower=0.0)
+        self.assertAlmostEqual(pest.estimated_theta["a"], 0.0, places=6)
+        for method in ("reduced_hessian", "finite_difference"):
+            with self.assertRaisesRegex(
+                ValueError, r"parameters are at a bound: a = ", msg=method
+            ):
+                pest.cov_est(method=method)
+
+    def test_cov_est_finite_difference_step_leaves_bounds(self):
+        # interior estimate a = -0.5 with the bound 2e-4 below it: a relative
+        # step of 1e-3 moves a to -0.5005, outside the bound
+        pest = self._estimator(a_lower=-0.5 - 2e-4)
+        with self.assertRaisesRegex(ValueError, "Use a smaller step"):
+            pest.cov_est(method="finite_difference", step=1e-3)
+        # a smaller step stays inside and gives the exact covariance
+        # (J^T W J)^-1 of the linear model
+        cov = pest.cov_est(method="finite_difference", step=1e-5)
+        J = np.array([[1.0, x] for x, _ in self.XY])
+        expected = np.linalg.inv(J.T @ J / 0.1**2)
+        np.testing.assert_allclose(cov.values, expected, rtol=1e-6)
+
+    def test_cov_est_interior_unchanged(self):
+        pest = self._estimator(a_lower=-10.0)
+        J = np.array([[1.0, x] for x, _ in self.XY])
+        expected = np.linalg.inv(J.T @ J / 0.1**2)
+        for method in ("reduced_hessian", "finite_difference"):
+            cov = pest.cov_est(method=method)
+            np.testing.assert_allclose(cov.values, expected, rtol=1e-6)
 
 
 @unittest.skipIf(
