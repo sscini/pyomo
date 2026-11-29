@@ -39,7 +39,10 @@ class ContinuousSet(SortedScalarSet):
         be included as discrete points in the :py:class:`ContinuousSet`
         and will be used to bound the points added to the
         :py:class:`ContinuousSet` through the 'initialize' argument,
-        a data file, or the add() method
+        a data file, or the add() method. Points must be added before the
+        set is discretized: adding a new point afterwards raises a
+        ValueError, because no discretization equation would constrain the
+        variables indexed by it
 
     Attributes
     ----------
@@ -254,6 +257,31 @@ class ContinuousSet(SortedScalarSet):
             )
         self._fe = list(self)
         timer.report()
+
+    def _update_impl(self, values):
+        # Points added after a discretization transformation would index
+        # new variables that no discretization (or other) equation
+        # constrains, so the model would be silently wrong. The
+        # transformations record their scheme only after they have added
+        # their own points, so this check does not affect them.
+        if 'scheme' in self._discretization_info:
+            values = self._cb_reject_new_points(values)
+        super()._update_impl(values)
+
+    def _cb_reject_new_points(self, val_iter):
+        for value in val_iter:
+            if value not in self:
+                raise ValueError(
+                    "Cannot add the point %s to ContinuousSet '%s': the set "
+                    "has already been discretized (scheme '%s'). Components "
+                    "indexed by the set would have no discretization "
+                    "equations at a point added now, so the model would be "
+                    "wrong. Add the point (e.g., a measurement time) when "
+                    "the ContinuousSet is declared (initialize=...) or "
+                    "before applying the discretization transformation."
+                    % (value, self.name, self._discretization_info['scheme'])
+                )
+            yield value
 
     def find_nearest_index(self, target, tolerance=None):
         """Returns the index of the nearest point in the
