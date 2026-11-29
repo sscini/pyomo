@@ -107,8 +107,10 @@ Load the experimental data into Python and create an instance of your
 :class:`~pyomo.contrib.parmest.experiment.Experiment` class for each set of experimental data.
 In this example, each measurement of `y` is treated as a separate experiment.
 Experiments do not need to be alike: they can measure different outputs or a
-different number of data points. Within one experiment, all outputs must be
-measured at the same data points.
+different number of data points. Within one experiment, the outputs can also
+be measured at different data points (for example, when a measured value is
+missing for one output only, remove that output's data point from
+``experiment_outputs``): every measured value is one residual.
 
 .. doctest::
     :skipif: not __import__('pyomo.contrib.parmest.parmest').contrib.parmest.parmest.parmest_available
