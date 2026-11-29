@@ -490,6 +490,20 @@ def _is_missing_value(value):
         return False
 
 
+def _project_onto_bounds(var, value):
+    """
+    value moved onto the bounds of var if it lies outside them (None is
+    returned unchanged)
+    """
+    if value is None:
+        return value
+    if var.lb is not None and value < var.lb:
+        return var.lb
+    if var.ub is not None and value > var.ub:
+        return var.ub
+    return value
+
+
 def _get_labeled_model(experiment):
     """
     Returns the annotated Pyomo model from the Experiment class
@@ -2237,9 +2251,12 @@ class Estimator:
                         frac = step / n_steps
                         for v, a, b in zip(theta_vars, origin, target):
                             if a is None or b is None:
-                                v.fix(b)
+                                v.fix(_project_onto_bounds(v, b))
                             else:
-                                v.fix(a + frac * (b - a))
+                                # origin may come from a solver solution
+                                # just past an active bound (see
+                                # _profile_sweep)
+                                v.fix(_project_onto_bounds(v, a + frac * (b - a)))
                         results_ok, termination = _solve_block(block)
                         if not results_ok:
                             break
@@ -2249,7 +2266,7 @@ class Estimator:
                 for obj in objectives:
                     obj.deactivate()
                 for v, value, fixed in zip(theta_vars, target, was_fixed):
-                    v.set_value(value)
+                    v.set_value(_project_onto_bounds(v, value))
                     if not fixed:
                         v.unfix()
 
@@ -3698,6 +3715,20 @@ class Estimator:
                 )
         return pd.DataFrame(rows).set_index(["profiled_theta", "alpha"])
 
+    def _theta_bounds(self):
+        """
+        (lb, ub) of each theta, keyed by theta name, from the first
+        experiment's parmest model
+        """
+        model = self._create_parmest_model(0)
+        names, cuids = self._expanded_theta_info(model)
+        bounds = {}
+        for name, cuid in zip(names, cuids):
+            var = cuid.find_component_on(model)
+            if var is not None:
+                bounds[name] = (var.lb, var.ub)
+        return bounds
+
     def _profile_sweep(
         self,
         profiled_theta_list,
@@ -3725,6 +3756,27 @@ class Estimator:
         rows = []
         best_obj = None
         best_theta = None
+        # Warm starts come from solver solutions, which may lie outside a
+        # theta bound by up to IPOPT's bound relaxation (bound_relax_factor,
+        # 1e-8 * max(1, |bound|) by default) when that bound is active.
+        # Setting such a value on the bounded theta of every scenario block
+        # (and again for each state-initialization step) logged a W1002
+        # "outside the bounds" warning each time. Projecting onto the bounds
+        # moves the start by no more than the solver tolerance.
+        theta_bounds = self._theta_bounds()
+
+        def _project(theta):
+            projected = dict(theta)
+            for name, value in theta.items():
+                lb, ub = theta_bounds.get(name, (None, None))
+                if value is None:
+                    continue
+                if lb is not None and value < lb:
+                    projected[name] = lb
+                elif ub is not None and value > ub:
+                    projected[name] = ub
+            return projected
+
         for pname in profiled_theta_list:
             # The theta_hat value is always solved, so each profile includes
             # the baseline; np.unique also sorts
@@ -3743,7 +3795,7 @@ class Estimator:
             # Solution at the first value solved (closest to theta_hat),
             # used to start the second side. With "neighbor", the solved model
             # is kept too, so the next value starts from its states as well
-            center_theta = theta_hat
+            center_theta = _project(theta_hat)
             center_model = None
             center_value = branches[0][0]
             for branch in branches:
@@ -3775,10 +3827,10 @@ class Estimator:
                     if success:
                         consecutive_failures = 0
                         if warmstart == "neighbor":
-                            previous_theta = theta_conv
+                            previous_theta = _project(theta_conv)
                             previous_model = self.ef_instance
                             if value == center_value:
-                                center_theta = theta_conv
+                                center_theta = _project(theta_conv)
                                 center_model = self.ef_instance
                         # Track the lowest objective to check the baseline
                         if best_obj is None or obj_val < best_obj:

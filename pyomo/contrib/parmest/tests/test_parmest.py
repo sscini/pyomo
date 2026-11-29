@@ -4318,6 +4318,27 @@ class TestParmestProfileLikelihood(unittest.TestCase):
             )
         self.assertIn("so the profile of 'A' is not valid", LOG.getvalue())
 
+    @unittest.skipIf(not ipopt_available, "The 'ipopt' solver is not available")
+    def test_profile_warm_start_with_active_bound_logs_no_bound_warning(self):
+        # With theta_a fixed at a, the profiled optimum is theta_b = 5 - 2a,
+        # so for a <= 1 theta_b sits on its upper bound 3. IPOPT returns it
+        # up to 1e-8 * 3 past the bound (bound relaxation); that solution is
+        # the warm start of the next grid value, and setting it on the bounded
+        # theta logged "outside the bounds" (W1002) warnings.
+        pest = _build_two_theta_estimator()
+        with LoggingIntercept(module="pyomo.core", level=logging.WARNING) as LOG:
+            prof, _, _, _ = pest.profile_likelihood(
+                "theta_a", grid=[0.0, 0.5, 1.0, 1.5, 2.5]
+            )
+        self.assertNotIn("outside the bounds", LOG.getvalue())
+        self.assertTrue(prof["success"].all())
+        # the profile is the exact one: theta_b = min(5 - 2a, 3) and
+        # obj = (1/3) * 0.5 * sum(((2 - a) x + 1 - theta_b)^2), x = 1, 2, 3
+        for a in (0.0, 0.5, 1.0, 1.5, 2.5):
+            b = min(5 - 2 * a, 3.0)
+            obj = sum(((2 - a) * x + 1 - b) ** 2 for x in (1, 2, 3)) / 6
+            self.assertAlmostEqual(prof.loc[("theta_a", a), "obj"], obj, places=6)
+
     def test_profile_auto_grid_from_bounds(self):
         pest = _build_two_theta_estimator()
         # theta_a bounds are (0, 4)
