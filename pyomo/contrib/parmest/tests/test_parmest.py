@@ -2427,8 +2427,9 @@ class TestCountTotalExperiments(unittest.TestCase):
         ]
 
         with self.assertRaisesRegex(
-            AssertionError,
-            "Experiment outputs must have the same number of indices or data points",
+            ValueError,
+            "Experiment outputs must have the same number of indices or data "
+            "points: 'z' has 1 and 'y' has 2",
         ):
             parmest._count_total_experiments(exp_list)
 
@@ -2440,8 +2441,9 @@ class TestCountTotalExperiments(unittest.TestCase):
         ]
 
         with self.assertRaisesRegex(
-            AssertionError,
-            "Experiment outputs must share the same indices or data points",
+            ValueError,
+            "Experiment outputs must share the same indices or data points: "
+            "'z' and 'y' differ at",
         ):
             parmest._count_total_experiments(exp_list)
 
@@ -2453,10 +2455,26 @@ class TestCountTotalExperiments(unittest.TestCase):
         ]
 
         with self.assertRaisesRegex(
-            AssertionError,
-            "The first index of experiment outputs must be the data point",
+            ValueError,
+            "The first index of experiment outputs must be the data point "
+            r"\(e.g., the time\). Output 'z\[A,0.0\]' has the first index 'A'",
         ):
             parmest._count_total_experiments(exp_list)
+
+    def test_estimator_rejects_time_not_in_first_index(self):
+        # The same check runs when an Estimator is built with "SSE" and no
+        # measurement errors (the case that counts data points); it must be
+        # an error, not an assert that python -O would skip
+        exp_list = [
+            IndexedOutputExperiment(
+                y_points=[(0.0, "A"), (1.0, "A")], z_points=[("A", 0.0), ("A", 1.0)]
+            )
+        ]
+
+        with self.assertRaisesRegex(
+            ValueError, "The first index of experiment outputs must be the data point"
+        ):
+            parmest.Estimator(exp_list, obj_function="SSE")
 
 
 ###########################
