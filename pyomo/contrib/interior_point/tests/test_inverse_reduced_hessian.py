@@ -167,6 +167,32 @@ class TestInverseReducedHessian(unittest.TestCase):
         )
         print("test_with_binding_constraint should see an error raised.")
 
+    def test_variable_pinned_at_bound(self):
+        # Linear least squares in (a, b), plus a variable s that an equality
+        # pins to its lower bound. IPOPT returns s exactly at the bound, where
+        # the barrier term z / (s - lb) is not finite. The inverse reduced
+        # hessian of 0.5 * SSE with respect to (a, b) is (J^T J)^-1 with
+        # J = [x, 1], independent of s.
+        x = [0.0, 1.0, 2.0, 3.0, 4.0]
+        y = [0.1, 1.1, 1.9, 3.2, 3.9]
+        m = pyo.ConcreteModel()
+        m.a = pyo.Var(initialize=1.0)
+        m.b = pyo.Var(initialize=0.0)
+        m.s = pyo.Var(bounds=(0, None), initialize=1.0)
+        m.pin = pyo.Constraint(expr=m.s == 0)
+        m.obj = pyo.Objective(
+            expr=0.5 * sum((y[i] - m.a * x[i] - m.b - m.s) ** 2 for i in range(5))
+        )
+        status, inv_red_hess = inv_reduced_hessian_barrier(m, [m.a, m.b])
+        self.assertTrue(check_optimal_termination(status))
+
+        J = np.array([[xi, 1.0] for xi in x])
+        expected = np.linalg.inv(J.T @ J)  # [[0.1, -0.2], [-0.2, 0.6]]
+        np.testing.assert_allclose(inv_red_hess, expected, rtol=1e-6, atol=1e-9)
+        # the model is returned as it was: s free, the pinning constraint active
+        self.assertFalse(m.s.fixed)
+        self.assertTrue(m.pin.active)
+
 
 if __name__ == '__main__':
     unittest.main()
