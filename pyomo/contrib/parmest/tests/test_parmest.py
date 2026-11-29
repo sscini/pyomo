@@ -2379,6 +2379,35 @@ class TestParmestBlockEF(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"\['y\[1\]'\]"):
             parmest.SSE_weighted(m)
 
+    def test_missing_output_value_check_other_missing_types(self):
+        # float32 NaN (a float32 data column) and pd.NA (a nullable pandas
+        # column) are missing values too; before, float32 NaN reached the
+        # solver and pd.NA raised a bare TypeError
+        for missing in (np.float32("nan"), pd.NA, np.nan):
+            m = pyo.ConcreteModel()
+            m.y = pyo.Var([0, 1], initialize=0.0)
+            m.experiment_outputs = pyo.Suffix(direction=pyo.Suffix.LOCAL)
+            m.experiment_outputs.update([(m.y[0], np.float32(1.0)), (m.y[1], missing)])
+            m.unknown_parameters = pyo.Suffix(direction=pyo.Suffix.LOCAL)
+            with self.assertRaisesRegex(
+                ValueError,
+                r"missing measured values \(None or NaN\): \['y\[1\]'\]",
+                msg=repr(missing),
+            ):
+                parmest.SSE(m)
+
+    def test_missing_output_value_message_names_shared_data_points(self):
+        pest = _build_estimator([(1.0, 2.0), (2.0, float("nan"))])
+
+        with self.assertRaisesRegex(
+            ValueError, "remove the data point for all outputs"
+        ):
+            pest.theta_est()
+
+    def test_present_output_values_are_not_missing(self):
+        for value in (np.float32(1.0), np.int64(2), 0.0, 3):
+            self.assertFalse(parmest._is_missing_value(value), msg=repr(value))
+
     def test_invalid_solver_name_raises_runtimeerror(self):
         pest = _build_estimator([(1.0, 2.0), (2.0, 4.0)])
 
