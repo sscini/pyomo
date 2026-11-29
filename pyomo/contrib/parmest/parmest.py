@@ -2249,14 +2249,20 @@ class Estimator:
                         v.set_value(value, skip_validation=True)
                     for step in range(1, n_steps + 1):
                         frac = step / n_steps
-                        for v, a, b in zip(theta_vars, origin, target):
+                        for v, a, b, fixed in zip(
+                            theta_vars, origin, target, was_fixed
+                        ):
                             if a is None or b is None:
-                                v.fix(_project_onto_bounds(v, b))
+                                value = b
                             else:
-                                # origin may come from a solver solution
-                                # just past an active bound (see
-                                # _profile_sweep)
-                                v.fix(_project_onto_bounds(v, a + frac * (b - a)))
+                                value = a + frac * (b - a)
+                            if not fixed:
+                                # a free theta starts from a warm start, which
+                                # may come from a solver solution just past an
+                                # active bound (see _profile_sweep); a fixed
+                                # theta (e.g. the profiled value) is kept
+                                value = _project_onto_bounds(v, value)
+                            v.fix(value)
                         results_ok, termination = _solve_block(block)
                         if not results_ok:
                             break
@@ -2266,7 +2272,7 @@ class Estimator:
                 for obj in objectives:
                     obj.deactivate()
                 for v, value, fixed in zip(theta_vars, target, was_fixed):
-                    v.set_value(_project_onto_bounds(v, value))
+                    v.set_value(value if fixed else _project_onto_bounds(v, value))
                     if not fixed:
                         v.unfix()
 
