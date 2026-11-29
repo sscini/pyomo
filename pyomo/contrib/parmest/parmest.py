@@ -458,14 +458,14 @@ def _count_total_experiments(experiment_list):
     `m.CB[t]`) measured at the same data point. Counting only the data points
     in that case would overestimate sigma^2 by (n - p) / (n_points - p).
 
-    Assumptions:
-
-    Experiment outputs can be scaler variables (e.g., `m.y1`, `m.y2`)
-    or
-    Experiment outputs can be indexed variables (e.g., `m.CA[t]`, `m.CB[t]`,
-    `m.C[t, "A"]`, `m.C[t, "B"]`). The data-point variable (e.g., `t`) must
-    be the first index. Within each experiment, the output families are
-    expected to share the same time points.
+    The count needs no structure of the output indices: outputs may be
+    scalar (e.g., `m.y1`) or indexed in any order (e.g., `m.C[t, "A"]` or
+    `m.C["A", t]`), and the outputs of one experiment may be measured at
+    different data points (e.g., `m.CA` at every time and `m.CB` at some).
+    So validate_experiment_outputs, whose shared-data-point rules were only
+    needed to count data points, is not applied here, and the same outputs
+    are accepted whatever the objective and whether or not the measurement
+    errors are given.
 
     Parameters
     ----------
@@ -483,13 +483,9 @@ def _count_total_experiments(experiment_list):
 
     for experiment in experiment_list:
         model = _get_labeled_model(experiment)
-        output_vars = model.experiment_outputs
-
-        # check if the experiment outputs are defined correctly
-        validate_experiment_outputs(output_vars)
 
         # one residual per measured output value
-        total_residuals += len(output_vars)
+        total_residuals += len(model.experiment_outputs)
 
     return total_residuals
 

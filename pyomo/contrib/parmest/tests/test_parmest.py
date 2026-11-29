@@ -2425,7 +2425,7 @@ class TestCountTotalExperiments(unittest.TestCase):
         self.assertAlmostEqual(theta["theta"], theta_hat, places=6)
         self.assertAlmostEqual(cov.loc["theta", "theta"], var_expected, places=6)
 
-    def test_count_total_experiments_rejects_mismatched_output_lengths(self):
+    def test_validate_experiment_outputs_rejects_mismatched_output_lengths(self):
         exp_list = [
             IndexedOutputExperiment(
                 y_points=[(0.0, "A"), (1.0, "A")], z_points=[(0.0, "A")]
@@ -2436,9 +2436,11 @@ class TestCountTotalExperiments(unittest.TestCase):
             AssertionError,
             "Experiment outputs must have the same number of indices or data points",
         ):
-            parmest._count_total_experiments(exp_list)
+            parmest.validate_experiment_outputs(
+                exp_list[0].get_labeled_model().experiment_outputs
+            )
 
-    def test_count_total_experiments_rejects_mismatched_time_points(self):
+    def test_validate_experiment_outputs_rejects_mismatched_time_points(self):
         exp_list = [
             IndexedOutputExperiment(
                 y_points=[(0.0, "A"), (1.0, "A")], z_points=[(0.0, "A"), (2.0, "A")]
@@ -2449,9 +2451,11 @@ class TestCountTotalExperiments(unittest.TestCase):
             AssertionError,
             "Experiment outputs must share the same indices or data points",
         ):
-            parmest._count_total_experiments(exp_list)
+            parmest.validate_experiment_outputs(
+                exp_list[0].get_labeled_model().experiment_outputs
+            )
 
-    def test_count_total_experiments_rejects_time_not_in_first_index(self):
+    def test_validate_experiment_outputs_rejects_time_not_in_first_index(self):
         exp_list = [
             IndexedOutputExperiment(
                 y_points=[(0.0, "A"), (1.0, "A")], z_points=[("A", 0.0), ("A", 1.0)]
@@ -2462,7 +2466,25 @@ class TestCountTotalExperiments(unittest.TestCase):
             AssertionError,
             "The first index of experiment outputs must be the data point",
         ):
-            parmest._count_total_experiments(exp_list)
+            parmest.validate_experiment_outputs(
+                exp_list[0].get_labeled_model().experiment_outputs
+            )
+
+    def test_count_total_experiments_ragged_and_reordered_outputs(self):
+        # One residual per measured value, whatever the index structure:
+        # y at 2 points + z at 1 point, and outputs indexed (species, t)
+        ragged = [
+            IndexedOutputExperiment(
+                y_points=[(0.0, "A"), (1.0, "A")], z_points=[(0.0, "A")]
+            )
+        ]
+        reordered = [
+            IndexedOutputExperiment(
+                y_points=[(0.0, "A"), (1.0, "A")], z_points=[("A", 0.0), ("A", 1.0)]
+            )
+        ]
+        self.assertEqual(parmest._count_total_experiments(ragged), 3)
+        self.assertEqual(parmest._count_total_experiments(reordered), 4)
 
 
 class HeterogeneousOutputExperiment(Experiment):
@@ -2505,6 +2527,52 @@ class HeterogeneousOutputExperiment(Experiment):
         return self.model
 
 
+class RaggedOutputExperiment(Experiment):
+    # Measures y[t] = theta * t at the times of data_y and z[t] = 2 * theta * t
+    # at the times of data_z, which may be a subset (ragged outputs)
+    def __init__(self, data_y, data_z, sigma=None):
+        self.data_y = dict(data_y)
+        self.data_z = dict(data_z)
+        self.sigma = sigma
+        self.model = None
+
+    def create_model(self):
+        m = pyo.ConcreteModel()
+
+        m.T = pyo.Set(initialize=sorted(set(self.data_y) | set(self.data_z)))
+        m.theta = pyo.Var(initialize=1.0, bounds=(-10.0, 10.0))
+        m.y = pyo.Var(m.T, initialize=0.0)
+        m.z = pyo.Var(m.T, initialize=0.0)
+
+        @m.Constraint(m.T)
+        def y_link(m, t):
+            return m.y[t] == m.theta * t
+
+        @m.Constraint(m.T)
+        def z_link(m, t):
+            return m.z[t] == 2.0 * m.theta * t
+
+        self.model = m
+
+    def label_model(self):
+        m = self.model
+
+        m.experiment_outputs = pyo.Suffix(direction=pyo.Suffix.LOCAL)
+        m.experiment_outputs.update((m.y[t], v) for t, v in self.data_y.items())
+        m.experiment_outputs.update((m.z[t], v) for t, v in self.data_z.items())
+
+        m.unknown_parameters = pyo.Suffix(direction=pyo.Suffix.LOCAL)
+        m.unknown_parameters.update([(m.theta, pyo.ComponentUID(m.theta))])
+
+        m.measurement_error = pyo.Suffix(direction=pyo.Suffix.LOCAL)
+        m.measurement_error.update((y, self.sigma) for y in m.experiment_outputs)
+
+    def get_labeled_model(self):
+        self.create_model()
+        self.label_model()
+        return self.model
+
+
 @unittest.skipIf(
     not parmest.parmest_available,
     "Cannot test parmest: required dependencies are missing",
@@ -2535,6 +2603,38 @@ class TestHeterogeneousExperiments(unittest.TestCase):
         self.assertEqual(parmest._count_total_experiments(exp_list), 5)
         self.assertAlmostEqual(theta["theta"], theta_hat, places=6)
         self.assertAlmostEqual(cov.loc["theta", "theta"], var_expected, places=6)
+
+    def test_ragged_outputs_within_an_experiment(self):
+        # One experiment measures y = theta * t at 3 times and
+        # z = 2 * theta * t at 2 of them (a missing z value removed). With
+        # "SSE" and no measurement errors, sigma^2 = RSS / (N - p) over the
+        # N = 5 residuals, and the result equals exact linear regression.
+        # The same data must be accepted with and without measurement errors.
+        data_y = {1.0: 1.1, 2.0: 1.9, 3.0: 3.2}
+        data_z = {1.0: 2.1, 3.0: 6.2}
+        exp_list = [RaggedOutputExperiment(data_y, data_z)]
+
+        pest = parmest.Estimator(exp_list, obj_function="SSE")
+        obj, theta = pest.theta_est()
+        cov = pest.cov_est(method="finite_difference")
+
+        J = np.array([t for t in data_y] + [2.0 * t for t in data_z])
+        b = np.array(list(data_y.values()) + list(data_z.values()))
+        theta_hat = (J @ b) / (J @ J)
+        rss = np.sum((b - J * theta_hat) ** 2)
+        var_expected = rss / (len(b) - 1) / (J @ J)
+
+        self.assertEqual(pest.number_exp, 5)
+        self.assertAlmostEqual(theta["theta"], theta_hat, places=6)
+        self.assertAlmostEqual(cov.loc["theta", "theta"], var_expected, places=6)
+
+        # known sigma = 0.1 for every output: cov = (J^T W J)^-1
+        exp_known = [RaggedOutputExperiment(data_y, data_z, sigma=0.1)]
+        pest_w = parmest.Estimator(exp_known, obj_function="SSE_weighted")
+        obj_w, theta_w = pest_w.theta_est()
+        cov_w = pest_w.cov_est(method="finite_difference")
+        self.assertAlmostEqual(theta_w["theta"], theta_hat, places=6)
+        self.assertAlmostEqual(cov_w.loc["theta", "theta"], 0.1**2 / (J @ J), places=8)
 
 
 ###########################
