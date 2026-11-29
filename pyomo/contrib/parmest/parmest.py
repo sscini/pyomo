@@ -426,10 +426,14 @@ def _format_outputs_index_as_tuple(index):
 def validate_experiment_outputs(output_vars):
     """
     Checks that:
-    1. All variables in the `experiment_outputs` attribute have the same
+    1. The first index of every indexed output is the data point (e.g., the
+    time), so `m.C[t, "A"]` is valid and `m.C["A", t]` is not
+    2. All variables in the `experiment_outputs` attribute have the same
     number of indices
-    2. All variables in the `experiment_outputs` attribute share the same
+    3. All variables in the `experiment_outputs` attribute share the same
     index set
+
+    A ValueError naming the offending output is raised otherwise.
 
     Parameters
     ----------
@@ -452,9 +456,13 @@ def validate_experiment_outputs(output_vars):
             index_tuple = _format_outputs_index_as_tuple(index)
 
             # check if the first indexing is the data index
-            assert isinstance(
-                index_tuple[0], (int, float)
-            ), "The first index of experiment outputs must be the data point"
+            if not isinstance(index_tuple[0], (int, float)):
+                raise ValueError(
+                    "The first index of experiment outputs must be the data "
+                    f"point (e.g., the time). Output '{comp.name}' has the "
+                    f"first index {index_tuple[0]!r}; index the output with "
+                    "the data point first, e.g. C[t, 'A'] instead of C['A', t]."
+                )
 
         parent = comp.parent_component().name
         grouped_indices[parent].append(index)
@@ -474,13 +482,22 @@ def validate_experiment_outputs(output_vars):
         ref_indices = grouped_indices[ref_name]
 
         for name in names[1:]:
-            assert len(grouped_indices[name]) == len(
-                ref_indices
-            ), "Experiment outputs must have the same number of indices or data points"
+            if len(grouped_indices[name]) != len(ref_indices):
+                raise ValueError(
+                    "Experiment outputs must have the same number of indices "
+                    f"or data points: '{name}' has {len(grouped_indices[name])} "
+                    f"and '{ref_name}' has {len(ref_indices)}."
+                )
 
-            assert (
-                grouped_indices[name] == ref_indices
-            ), "Experiment outputs must share the same indices or data points"
+            if grouped_indices[name] != ref_indices:
+                differ = sorted(
+                    set(grouped_indices[name]).symmetric_difference(ref_indices),
+                    key=str,
+                )
+                raise ValueError(
+                    "Experiment outputs must share the same indices or data "
+                    f"points: '{name}' and '{ref_name}' differ at {differ[:5]}."
+                )
 
 
 def _count_total_experiments(experiment_list):
