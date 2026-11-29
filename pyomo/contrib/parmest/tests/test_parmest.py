@@ -1974,6 +1974,59 @@ class TestRegularizationCore(unittest.TestCase):
             cov.values, np.linalg.inv(np.array([[1.0, 1.0], [1.0, 2.0]]))
         )
 
+    def test_compute_covariance_matrix_badly_scaled_fim_is_not_singular(self):
+        # An uncentred Arrhenius fit: prefactor A ~ 6e9 next to a parameter of
+        # order 1, with correlation r = 0.99999. In units where both are of
+        # order 1, the FIM is the correlation matrix C (eigenvalues 1 +- r), so
+        # the data determine both parameters. In the original units
+        # F = S C S with S = diag(1/6e9, 1): an absolute rank test calls F
+        # rank 1. The covariance is S^-1 C^-1 S^-1, with the closed form
+        # C^-1 = [[1, -r], [-r, 1]] / (1 - r^2).
+        exp_list = [self.DummyExperiment()]
+        r = 0.99999
+        s = np.array([1.0 / 6e9, 1.0])
+        C = np.array([[1.0, r], [r, 1.0]])
+        fim = np.outer(s, s) * C
+
+        def fake_finite_difference_FIM(*args, **kwargs):
+            return fim
+
+        theta_vals = {"theta0": 6e9, "theta1": 1.0}
+        expected = np.outer(1.0 / s, 1.0 / s) * (
+            np.array([[1.0, -r], [-r, 1.0]]) / (1.0 - r**2)
+        )
+
+        original_finite_difference_FIM = parmest._finite_difference_FIM
+        try:
+            parmest._finite_difference_FIM = fake_finite_difference_FIM
+            cov = parmest.compute_covariance_matrix(
+                experiment_list=exp_list,
+                method=parmest.CovarianceMethod.finite_difference.value,
+                obj_function=parmest.SSE_weighted,
+                theta_vals=theta_vals,
+                step=1e-3,
+                solver="ipopt",
+                tee=False,
+            )
+            # a genuinely singular FIM is still caught in any units
+            fim = np.outer(s, s) * np.array([[1.0, 1.0], [1.0, 1.0]])
+            with self.assertRaisesRegex(
+                RuntimeError, r"FIM is singular \(rank 1 of 2\)"
+            ):
+                parmest.compute_covariance_matrix(
+                    experiment_list=exp_list,
+                    method=parmest.CovarianceMethod.finite_difference.value,
+                    obj_function=parmest.SSE_weighted,
+                    theta_vals=theta_vals,
+                    step=1e-3,
+                    solver="ipopt",
+                    tee=False,
+                )
+        finally:
+            parmest._finite_difference_FIM = original_finite_difference_FIM
+
+        np.testing.assert_allclose(cov.values, expected, rtol=1e-8)
+
     def test_compute_covariance_matrix_reorders_prior_fim_by_parameter_name(self):
         exp_list = [self.DummyExperiment()]
 

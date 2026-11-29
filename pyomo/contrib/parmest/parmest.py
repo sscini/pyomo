@@ -953,12 +953,31 @@ def compute_covariance_matrix(
         # the prior information is added with the same scaling for both
         FIM += expanded_prior_FIM * regularization_weight
 
-    # check that the FIM is nonsingular before inverting it. np.linalg.inv only
+    # Check that the FIM is nonsingular before inverting it. np.linalg.inv only
     # fails for an exactly singular matrix; a numerically singular FIM would
-    # give a meaningless covariance matrix, so it is an error here too
-    rank = np.linalg.matrix_rank(FIM)
+    # give a meaningless covariance matrix, so it is an error here too.
+    #
+    # The test must not depend on the units of the parameters. Rescaling
+    # theta_i by s_i turns the FIM F into D F D with D = diag(s), which has the
+    # same rank, but an absolute (or largest-singular-value-relative) tolerance
+    # on F itself changes with s: e.g. an Arrhenius prefactor of 6e9 next to an
+    # activation energy of 6e4 made a well-determined fit look singular. The
+    # rank is therefore tested on the Jacobi-scaled FIM D F D with
+    # D = diag(1 / sqrt(F_ii)), which has a unit diagonal (a correlation-like
+    # matrix) and is the same for every choice of units; Jacobi scaling is
+    # within a factor n of the best diagonal scaling for the condition number
+    # (van der Sluis 1969). A parameter with no information (F_ii = 0) gives a
+    # zero row and so a rank deficiency, as it should. The covariance is
+    # computed from the same scaled matrix, cov = D (D F D)^-1 D, which avoids
+    # inverting the badly scaled F directly.
+    fim_diag = np.diag(FIM)
+    scale = np.where(
+        fim_diag > 0, 1.0 / np.sqrt(np.where(fim_diag > 0, fim_diag, 1.0)), 0.0
+    )
+    scaled_FIM = FIM * np.outer(scale, scale)
+    rank = np.linalg.matrix_rank(scaled_FIM)
     if rank < FIM.shape[0]:
-        eigen_values, eigen_vectors = np.linalg.eigh(FIM)
+        eigen_values, eigen_vectors = np.linalg.eigh(scaled_FIM)
         null_direction = eigen_vectors[:, 0]
         loadings = ", ".join(
             f"{name} ({weight:.3g})"
@@ -969,16 +988,19 @@ def compute_covariance_matrix(
             f"The FIM is singular (rank {rank} of {FIM.shape[0]}), so the "
             f"covariance matrix is not defined: the data do not determine all "
             f"parameters. The direction with the smallest eigenvalue "
-            f"({eigen_values[0]:.3g}) involves: {loadings}. Consider fixing or "
+            f"({eigen_values[0]:.3g}, of the FIM scaled to a unit diagonal) "
+            f"involves: {loadings}. Consider fixing or "
             f"reparameterizing these parameters, collecting more informative "
             f"data, or adding prior information (regularization='L2')."
         )
 
-    # calculate the covariance matrix
-    cov = np.linalg.inv(FIM)
+    # calculate the covariance matrix from the scaled FIM
+    scaled_cov = np.linalg.inv(scaled_FIM)
+    cov = scaled_cov * np.outer(scale, scale)
 
-    # check if the covariance matrix is positive semi-definite
-    eigen_values = np.linalg.eigvalsh(cov)
+    # check if the covariance matrix is positive semi-definite (on the scaled
+    # matrix, so the tolerance does not depend on the units either)
+    eigen_values = np.linalg.eigvalsh(scaled_cov)
     if any(eig_val < -1e-10 for eig_val in eigen_values):
         logger.warning("The covariance matrix is not positive semi-definite.")
 
