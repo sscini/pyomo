@@ -8,6 +8,7 @@
 # ____________________________________________________________________________________
 
 import sys
+import logging
 import os
 import subprocess
 from itertools import product
@@ -22,6 +23,7 @@ import pyomo.dae as dae
 
 from pyomo.common.dependencies import numpy as np, pandas as pd, scipy, matplotlib
 from pyomo.common.fileutils import this_file_dir
+from pyomo.common.log import LoggingIntercept
 from pyomo.contrib.parmest.experiment import Experiment
 from pyomo.contrib.pynumero.asl import AmplInterface
 
@@ -2186,6 +2188,60 @@ class IndexedOutputExperiment(Experiment):
         return self.model
 
 
+class LabelVariantExperiment(Experiment):
+    # y = a + b * x with options that produce each labeling mistake
+    def __init__(
+        self,
+        x,
+        y,
+        theta_labels=("a", "b"),
+        a_immutable_param=False,
+        free_input=False,
+        fixed_output=False,
+    ):
+        self.x, self.y = float(x), float(y)
+        self.theta_labels = theta_labels
+        self.a_immutable_param = a_immutable_param
+        self.free_input = free_input
+        self.fixed_output = fixed_output
+        self.model = None
+
+    def create_model(self):
+        m = pyo.ConcreteModel()
+        if self.a_immutable_param:
+            m.a = pyo.Param(initialize=0.5, mutable=False)
+        else:
+            m.a = pyo.Var(initialize=0.5, bounds=(-10.0, 10.0))
+        m.b = pyo.Var(initialize=0.8, bounds=(-10.0, 10.0))
+        m.x = pyo.Var(initialize=self.x)
+        if not self.free_input:
+            m.x.fix()
+        m.y = pyo.Var(initialize=self.y)
+        if self.fixed_output:
+            m.y.fix()
+        m.y_link = pyo.Constraint(expr=m.y == m.a + m.b * m.x)
+        self.model = m
+
+    def label_model(self):
+        m = self.model
+        m.experiment_outputs = pyo.Suffix(direction=pyo.Suffix.LOCAL)
+        m.experiment_outputs.update([(m.y, self.y)])
+        m.experiment_inputs = pyo.Suffix(direction=pyo.Suffix.LOCAL)
+        m.experiment_inputs.update([(m.x, self.x)])
+        m.unknown_parameters = pyo.Suffix(direction=pyo.Suffix.LOCAL)
+        m.unknown_parameters.update(
+            (getattr(m, name), pyo.ComponentUID(getattr(m, name)))
+            for name in self.theta_labels
+        )
+        m.measurement_error = pyo.Suffix(direction=pyo.Suffix.LOCAL)
+        m.measurement_error.update([(m.y, None)])
+
+    def get_labeled_model(self):
+        self.create_model()
+        self.label_model()
+        return self.model
+
+
 def _build_estimator(data, include_second_output=False):
     exp_list = [
         LinearThetaExperiment(x=x, y=y, include_second_output=include_second_output)
@@ -2387,6 +2443,64 @@ class TestParmestBlockEF(unittest.TestCase):
             ValueError, "Duplicate theta names are not allowed"
         ):
             pest.objective_at_theta(theta_values=duplicate_cols)
+
+
+@unittest.skipIf(
+    not parmest.parmest_available,
+    "Cannot test parmest: required dependencies are missing",
+)
+class TestEstimatorLabelValidation(unittest.TestCase):
+    XY = [(1.0, 1.3), (2.0, 2.1), (3.0, 2.9)]
+
+    def _exps(self, **kwargs):
+        return [LabelVariantExperiment(x, y, **kwargs) for x, y in self.XY]
+
+    def test_valid_labels_no_warning(self):
+        with LoggingIntercept(level=logging.WARNING) as LOG:
+            parmest.Estimator(self._exps(), obj_function="SSE")
+        self.assertEqual(LOG.getvalue(), "")
+
+    def test_immutable_param_theta_raises(self):
+        with self.assertRaisesRegex(
+            ValueError, "Unknown parameter 'a' of experiment 0 is an immutable Param"
+        ):
+            parmest.Estimator(self._exps(a_immutable_param=True), obj_function="SSE")
+
+    def test_theta_labels_differ_between_experiments_raises(self):
+        exps = self._exps()
+        exps[2] = LabelVariantExperiment(*self.XY[2], theta_labels=("b",))
+        with self.assertRaisesRegex(
+            ValueError, r"Experiment 2 differs from experiment 0: missing \['a'\]"
+        ):
+            parmest.Estimator(exps, obj_function="SSE")
+        exps[2] = LabelVariantExperiment(*self.XY[2])
+        exps[0] = LabelVariantExperiment(*self.XY[0], theta_labels=("b",))
+        with self.assertRaisesRegex(ValueError, r"extra \['a'\]"):
+            parmest.Estimator(exps, obj_function="SSE")
+
+    def test_free_input_warns(self):
+        with LoggingIntercept(level=logging.WARNING) as LOG:
+            parmest.Estimator(self._exps(free_input=True), obj_function="SSE")
+        self.assertIn("experiment_inputs that are not fixed: ['x']", LOG.getvalue())
+        self.assertIn(
+            "2 free variables and 1 equality constraints, so 1 degree(s) of "
+            "freedom besides the unknown parameters",
+            LOG.getvalue(),
+        )
+
+    def test_fixed_output_warns(self):
+        with LoggingIntercept(level=logging.WARNING) as LOG:
+            parmest.Estimator(self._exps(fixed_output=True), obj_function="SSE")
+        self.assertIn("experiment_outputs that are fixed: ['y']", LOG.getvalue())
+
+    def test_prior_matching_no_theta_raises(self):
+        prior = pd.DataFrame([[1.0]], index=["kr"], columns=["kr"])
+        with self.assertRaisesRegex(
+            ValueError, r"no label of prior_FIM \(\['kr'\]\) is an unknown parameter"
+        ):
+            parmest.Estimator(
+                self._exps(), obj_function="SSE", regularization="L2", prior_FIM=prior
+            )
 
 
 @unittest.skipIf(
