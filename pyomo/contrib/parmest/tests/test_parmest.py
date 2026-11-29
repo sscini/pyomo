@@ -2375,6 +2375,37 @@ class KnownSigmaLinearExperiment(Experiment):
         return self.model
 
 
+class StraightLineExperiment(Experiment):
+    # y = a + b * x at one x per experiment; sigma known (a float) or not (None)
+    def __init__(self, x, y, sigma=None):
+        self.x, self.y, self.sigma = float(x), float(y), sigma
+        self.model = None
+
+    def create_model(self):
+        m = pyo.ConcreteModel()
+        m.a = pyo.Var(initialize=0.5, bounds=(-100.0, 100.0))
+        m.b = pyo.Var(initialize=0.8, bounds=(-100.0, 100.0))
+        m.y = pyo.Var(initialize=self.y)
+        m.y_link = pyo.Constraint(expr=m.y == m.a + m.b * self.x)
+        self.model = m
+
+    def label_model(self):
+        m = self.model
+        m.experiment_outputs = pyo.Suffix(direction=pyo.Suffix.LOCAL)
+        m.experiment_outputs.update([(m.y, self.y)])
+        m.unknown_parameters = pyo.Suffix(direction=pyo.Suffix.LOCAL)
+        m.unknown_parameters.update(
+            [(m.a, pyo.ComponentUID(m.a)), (m.b, pyo.ComponentUID(m.b))]
+        )
+        m.measurement_error = pyo.Suffix(direction=pyo.Suffix.LOCAL)
+        m.measurement_error.update([(m.y, self.sigma)])
+
+    def get_labeled_model(self):
+        self.create_model()
+        self.label_model()
+        return self.model
+
+
 def _build_estimator(data, include_second_output=False):
     exp_list = [
         LinearThetaExperiment(x=x, y=y, include_second_output=include_second_output)
@@ -2989,6 +3020,83 @@ class TestCovEstKeepsSolverLog(unittest.TestCase):
                     self.assertEqual(f.read(), fit_log, msg=method)
             # the solver options of the Estimator are not modified
             self.assertEqual(pest.solver_options, {"output_file": log})
+
+
+@unittest.skipIf(
+    not parmest.parmest_available,
+    "Cannot test parmest: required dependencies are missing",
+)
+@unittest.skipIf(not ipopt_available, "The 'ipopt' solver is not available")
+@unittest.skipIf(not pynumero_ASL_available, "pynumero_ASL is not available")
+class TestRegularizedCovarianceConsistency(unittest.TestCase):
+    # S = 5 experiments of y = a + b x. The minimized objective is
+    # (1/S) * 0.5 * sum(r^2 / sigma^2) + 0.5 * w * dtheta^T P dtheta, a linear
+    # least-squares problem, so the estimate and the covariance (the inverse
+    # Hessian) are exact: theta solves (A + S w P) theta = J^T W y + S w P
+    # theta_ref with A = J^T W J, and cov = (A + S w P)^-1 (sigma known), or
+    # sigma_hat^2 (J^T J + S w P)^-1 with sigma_hat^2 = RSS / (N - p) (SSE,
+    # sigma unknown). Both covariance methods must give it.
+    XY = [(0.0, 0.9), (1.0, 2.2), (2.0, 2.8), (3.0, 4.3), (4.0, 4.9)]
+    P = np.array([[2.0, 0.5], [0.5, 1.0]])
+    THETA_REF = {"a": 0.5, "b": 0.8}
+    W_REG = 0.3
+
+    def _estimator(self, sigma, obj_function):
+        exp_list = [StraightLineExperiment(x, y, sigma) for x, y in self.XY]
+        pest = parmest.Estimator(
+            exp_list,
+            obj_function=obj_function,
+            regularization="L2",
+            prior_FIM=pd.DataFrame(self.P, index=["a", "b"], columns=["a", "b"]),
+            theta_ref=dict(self.THETA_REF),
+            regularization_weight=self.W_REG,
+        )
+        pest.theta_est()
+        return pest
+
+    def _exact(self, sigma):
+        J = np.array([[1.0, x] for x, _ in self.XY])
+        y = np.array([y for _, y in self.XY])
+        S = len(self.XY)
+        w = 1.0 if sigma is None else 1.0 / sigma**2
+        H = w * J.T @ J + S * self.W_REG * self.P
+        ref = np.array([self.THETA_REF["a"], self.THETA_REF["b"]])
+        theta = np.linalg.solve(H, w * J.T @ y + S * self.W_REG * self.P @ ref)
+        if sigma is not None:
+            return theta, np.linalg.inv(H)
+        rss = np.sum((y - J @ theta) ** 2)
+        return theta, rss / (len(y) - 2) * np.linalg.inv(H)
+
+    def test_sse_weighted_prior_precision(self):
+        theta, expected = self._exact(0.2)
+        pest = self._estimator(0.2, "SSE_weighted")
+        np.testing.assert_allclose(
+            [pest.estimated_theta["a"], pest.estimated_theta["b"]], theta, rtol=1e-6
+        )
+        for method in ("reduced_hessian", "finite_difference"):
+            cov = pest.cov_est(method=method)
+            np.testing.assert_allclose(cov.values, expected, rtol=1e-5, err_msg=method)
+
+    def test_sse_sigma_estimated_prior_precision(self):
+        theta, expected = self._exact(None)
+        pest = self._estimator(None, "SSE")
+        np.testing.assert_allclose(
+            [pest.estimated_theta["a"], pest.estimated_theta["b"]], theta, rtol=1e-6
+        )
+        for method in ("reduced_hessian", "finite_difference"):
+            cov = pest.cov_est(method=method)
+            np.testing.assert_allclose(cov.values, expected, rtol=1e-5, err_msg=method)
+
+    def test_sse_known_sigma_prior_precision(self):
+        # SSE with one known sigma: the posterior precision is
+        # (J^T J + S w P) / sigma^2
+        J = np.array([[1.0, x] for x, _ in self.XY])
+        S = len(self.XY)
+        expected = 0.2**2 * np.linalg.inv(J.T @ J + S * self.W_REG * self.P)
+        pest = self._estimator(0.2, "SSE")
+        for method in ("reduced_hessian", "finite_difference"):
+            cov = pest.cov_est(method=method)
+            np.testing.assert_allclose(cov.values, expected, rtol=1e-5, err_msg=method)
 
 
 @unittest.skipIf(

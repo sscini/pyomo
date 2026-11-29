@@ -2702,6 +2702,23 @@ class Estimator:
             cov_prior_FIM = self.prior_FIM
             cov_regularization_weight = self.regularization_weight
 
+        # The covariance must be the inverse Hessian of the objective that was
+        # minimized. That objective is the average over the S scenarios of
+        # (SSE or SSE_weighted) + 0.5 * w * (theta - theta_ref)^T P (theta - theta_ref),
+        # i.e. (1/S) * 0.5 * sum(r^2 / sigma^2) + 0.5 * w * dtheta^T P dtheta.
+        # Multiplying by S, the prior enters with weight S * w relative to the
+        # data: the posterior precision is J^T W J + S * w * P (SSE_weighted),
+        # and (J^T J + S * w * P) / sigma^2 (SSE, whose residuals are not
+        # divided by sigma). The reduced hessian is the Hessian of this
+        # objective and so already has this form; the finite-difference (and
+        # k_aug) FIM, J^T W J, gets the prior with this effective weight.
+        n_scenarios = self.obj_probability_constant
+
+        def _prior_weight(scale):
+            if cov_regularization_weight is None:
+                return None
+            return cov_regularization_weight * scale
+
         if self.obj_function == ObjectiveType.SSE:
             # check if the user defined the 'measurement_error' attribute
             if hasattr(ref_model, "measurement_error"):
@@ -2731,7 +2748,18 @@ class Estimator:
                         # when computing the inverse of the reduced hessian
                         # (the 1/2 in SSE cancels between the objective value
                         # and the inverse of the reduced hessian)
-                        measurement_var = self.obj_value / (
+                        # The residual variance uses the data part of the
+                        # objective only, not the L2 penalty
+                        data_obj = self.obj_value
+                        if self.regularization is not None:
+                            data_obj = (
+                                sum(
+                                    pyo.value(SSE(block))
+                                    for block in self.ef_instance.exp_scenarios.values()
+                                )
+                                / n_scenarios
+                            )
+                        measurement_var = data_obj / (
                             n - l
                         )  # estimate of the measurement error variance
                         cov = (
@@ -2757,7 +2785,9 @@ class Estimator:
                             step=step,
                             tee=self.tee,
                             prior_FIM=cov_prior_FIM,
-                            regularization_weight=cov_regularization_weight,
+                            regularization_weight=_prior_weight(
+                                n_scenarios / measurement_var
+                            ),
                             estimated_var=measurement_var,
                             solver_options=cov_solver_options,
                         )
@@ -2798,6 +2828,27 @@ class Estimator:
                             columns=self.estimated_theta.keys(),
                         )
                     else:
+                        sse_prior_weight = None
+                        if cov_regularization_weight is not None:
+                            # the SSE objective weights the prior relative to
+                            # unweighted residuals, so its precision is
+                            # S * w * P / sigma^2, which needs one sigma
+                            sigmas = [
+                                block.measurement_error[y_hat]
+                                for block in self.ef_instance.exp_scenarios.values()
+                                for y_hat in block.experiment_outputs
+                            ]
+                            if any(sig != sigmas[0] for sig in sigmas):
+                                raise ValueError(
+                                    "The covariance of an L2-regularized 'SSE' "
+                                    "estimate with known measurement errors "
+                                    "requires the same measurement error for "
+                                    "every output and experiment. Use "
+                                    "obj_function='SSE_weighted'."
+                                )
+                            sse_prior_weight = _prior_weight(
+                                n_scenarios / sigmas[0] ** 2
+                            )
                         cov = compute_covariance_matrix(
                             self.exp_list,
                             method,
@@ -2807,7 +2858,7 @@ class Estimator:
                             step=step,
                             tee=self.tee,
                             prior_FIM=cov_prior_FIM,
-                            regularization_weight=cov_regularization_weight,
+                            regularization_weight=sse_prior_weight,
                             solver_options=cov_solver_options,
                         )
 
@@ -2849,7 +2900,7 @@ class Estimator:
                             obj_function=self.covariance_objective,
                             theta_vals=self.estimated_theta,
                             prior_FIM=cov_prior_FIM,
-                            regularization_weight=cov_regularization_weight,
+                            regularization_weight=_prior_weight(n_scenarios),
                             step=step,
                             solver=solver,
                             tee=self.tee,
