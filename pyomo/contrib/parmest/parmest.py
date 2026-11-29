@@ -1669,6 +1669,10 @@ class Estimator:
         else:
             ref_model = self.ef_instance
 
+        # A covariance (and the intervals built from it) is only defined for
+        # estimates in the interior of the parameter bounds
+        self._check_theta_interior(ref_model, method, step)
+
         if method == CovarianceMethod.reduced_hessian.value:
             # compute the inverse reduced hessian to be used
             # in the "reduced_hessian" method
@@ -2006,6 +2010,66 @@ class Estimator:
             )
 
         return self._Q_opt(solver=solver, return_values=return_values, bootlist=None)
+
+    def _check_theta_interior(self, ref_model, method, step):
+        """
+        Raise a ValueError if an estimated theta is at one of its bounds, or
+        (for 'finite_difference') if a perturbed value theta * (1 +- step)
+        leaves its bounds.
+
+        At an active bound the estimate is a constrained optimum: the
+        gradient of the objective is not zero there, the usual asymptotic
+        normal theory does not apply, and the inverse (reduced) Hessian is not
+        the covariance of that parameter. The barrier term of the bound then
+        dominates the reduced Hessian, which gave tiny or even negative
+        variances (a covariance matrix is positive semidefinite, so a negative
+        variance is impossible). 'finite_difference' failed instead, because
+        theta was fixed outside its bounds. The tolerance is the one
+        pyomo.contrib.interior_point.inverse_reduced_hessian uses for the
+        same check (an absolute 1e-6).
+        """
+        if not hasattr(ref_model, "_parmest_theta_cuids") and not hasattr(
+            self.ef_instance, "_parmest_theta_cuids"
+        ):
+            return
+        cuids = self.ef_instance._parmest_theta_cuids
+        names = self.ef_instance._parmest_theta_names
+        bound_tolerance = 1e-6
+        at_bound = []
+        outside = []
+        for name, cuid in zip(names, cuids):
+            var = cuid.find_component_on(ref_model)
+            if var is None:
+                continue
+            value = self.estimated_theta[name]
+            lb, ub = var.lb, var.ub
+            if (lb is not None and value - lb <= bound_tolerance) or (
+                ub is not None and ub - value <= bound_tolerance
+            ):
+                at_bound.append(f"{name} = {value:.6g} (bounds {lb}, {ub})")
+            elif method == CovarianceMethod.finite_difference.value:
+                for perturbed in (value * (1 + step), value * (1 - step)):
+                    if (lb is not None and perturbed < lb) or (
+                        ub is not None and perturbed > ub
+                    ):
+                        outside.append(f"{name} = {value:.6g} (bounds {lb}, {ub})")
+                        break
+        if at_bound:
+            raise ValueError(
+                "The covariance matrix is not defined because these estimated "
+                "parameters are at a bound: " + "; ".join(at_bound) + ". "
+                "Report no covariance-based interval for them. To obtain the "
+                "covariance of the other parameters, fix these at their bound "
+                "values (remove them from unknown_parameters) and estimate "
+                "again, or relax the bounds if they are not physical limits."
+            )
+        if outside:
+            raise ValueError(
+                "The 'finite_difference' covariance perturbs each parameter by "
+                f"a relative step of {step}, which moves these parameters "
+                "outside their bounds: " + "; ".join(outside) + ". Use a "
+                "smaller step, or method='reduced_hessian'."
+            )
 
     def cov_est(self, method="finite_difference", solver="ipopt", step=1e-3):
         """
