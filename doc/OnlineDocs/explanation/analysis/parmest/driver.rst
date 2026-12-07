@@ -86,6 +86,8 @@ Pyomo `Suffix` components.
   parameters across multiple experiments.
   Within parmest, any parameters that are to be estimated are converted to unfixed variables.
   Variables that are to be estimated are also unfixed.
+  A `Param` must be mutable (``mutable=True``) to be estimated, and every experiment must
+  label the same unknown parameters.
 * ``m.measurement_error`` maps the measurement error (float, int) of the experiment output, or measurement
   (Pyomo `Param`, `Var`, or `Expression`) defined in the model.
 

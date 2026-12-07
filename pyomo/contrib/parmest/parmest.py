@@ -352,6 +352,72 @@ def _check_model_labels(model):
     logger.info("Model has expected labels.")
 
 
+def _validate_labeled_model(model, experiment_number):
+    """
+    Check the labels of one experiment's model.
+
+    Raises a ValueError for an unknown parameter that is a constant (an
+    immutable Param), which theta_est would silently leave unchanged.
+
+    Returns
+    -------
+    free_inputs : list of str
+        Variables labeled in "experiment_inputs" that are not fixed.
+    fixed_outputs : list of str
+        Variables labeled in "experiment_outputs" that are fixed.
+    """
+    _check_model_labels(model)
+
+    advice = "Declare it as a Var (recommended) or a mutable Param."
+    for theta in model.unknown_parameters:
+        # E.g., m.a[0] of an immutable Param m.a is stored as its value
+        if not hasattr(theta, "ctype"):
+            raise ValueError(
+                f"An unknown parameter of experiment {experiment_number} is "
+                f"the number {theta!r}, not a model component (an element of "
+                f"an immutable Param?). {advice}"
+            )
+        if theta.ctype is pyo.Param and not theta.parent_component().mutable:
+            raise ValueError(
+                f"Unknown parameter '{theta.name}' of experiment "
+                f"{experiment_number} is an immutable Param, a constant in "
+                f"the model. {advice}"
+            )
+
+    free_inputs = []
+    inputs = getattr(model, "experiment_inputs", None)
+    if inputs is not None:
+        free_inputs = [
+            v.name
+            for comp in inputs
+            for v in (comp.values() if comp.is_indexed() else [comp])
+            if getattr(v, "ctype", None) is pyo.Var and not v.fixed
+        ]
+    fixed_outputs = [
+        v.name
+        for v in model.experiment_outputs
+        if getattr(v, "ctype", None) is pyo.Var and v.fixed
+    ]
+    return free_inputs, fixed_outputs
+
+
+def _warn_label_issue(found, description, advice, num_experiments):
+    """
+    Log one warning for a labeling issue, naming the affected experiments.
+    found maps each affected experiment number to the names involved.
+    """
+    if not found:
+        return
+    numbers = list(found)
+    shown = ", ".join(str(i) for i in numbers[:10])
+    if len(numbers) > 10:
+        shown += ", ..."
+    logger.warning(
+        f"{description} in {len(numbers)} of {num_experiments} experiments "
+        f"({shown}); experiment {numbers[0]}: {found[numbers[0]][:5]}. {advice}"
+    )
+
+
 def _get_labeled_model(experiment):
     """
     Returns the annotated Pyomo model from the Experiment class
@@ -1128,17 +1194,58 @@ class Estimator:
         # TODO: delete this when the deprecated interface is removed
         self.pest_deprecated = None
 
-        # TODO This might not be needed here.
-        # We could collect the union (or intersect?) of thetas when the models are built
+        # The extensive form links only experiment 0's unknown parameters,
+        # so every experiment must label the same ones
         theta_names = []
-        for experiment in self.exp_list:
+        first_theta_names = None
+        free_inputs, fixed_outputs = {}, {}
+        for i, experiment in enumerate(self.exp_list):
             model = _get_labeled_model(experiment)
+            free, fixed = _validate_labeled_model(model, i)
+            if free:
+                free_inputs[i] = free
+            if fixed:
+                fixed_outputs[i] = fixed
             _, expanded_theta_names, _ = expanded_unknown_parameters(model)
+            if first_theta_names is None:
+                first_theta_names = expanded_theta_names
+            elif set(expanded_theta_names) != set(first_theta_names):
+                missing = sorted(set(first_theta_names) - set(expanded_theta_names))
+                extra = sorted(set(expanded_theta_names) - set(first_theta_names))
+                raise ValueError(
+                    f"Every experiment must label the same unknown parameters. "
+                    f"Experiment {i} differs from experiment 0: missing "
+                    f"{missing}, extra {extra}."
+                )
             theta_names.extend(expanded_theta_names)
+        _warn_label_issue(
+            free_inputs,
+            "experiment_inputs that are not fixed",
+            "Inputs are usually fixed at their measured values.",
+            len(self.exp_list),
+        )
+        _warn_label_issue(
+            fixed_outputs,
+            "experiment_outputs that are fixed",
+            "The residual of a fixed output does not depend on the unknown "
+            "parameters.",
+            len(self.exp_list),
+        )
         # Utilize list(dict.fromkeys(theta_names)) to preserve parameter
         # order compared with list(set(theta_names)), which had
         # nondeterministic ordering of parameters
         self.estimator_theta_names = list(dict.fromkeys(theta_names))
+
+        # Otherwise the L2 penalty would silently be 0
+        if self.regularization == RegularizationType.L2 and not any(
+            p in theta_names for p in self.prior_FIM.columns
+        ):
+            raise ValueError(
+                f"regularization='L2', but no label of prior_FIM "
+                f"{list(self.prior_FIM.columns)} is an unknown parameter "
+                f"{self.estimator_theta_names}, so the prior would have no "
+                "effect. Label prior_FIM with the unknown parameter names."
+            )
 
         self._second_stage_cost_exp = "SecondStageCost"
         # boolean to indicate if model is initialized using a square solve
