@@ -2253,7 +2253,7 @@ class TestParmestBlockEF(unittest.TestCase):
         pest = _build_estimator([(1.0, 2.0), (2.0, 4.0)])
         model = pest._create_scenario_blocks(bootlist=[0, 1, 1])
 
-        self.assertEqual(pest.obj_probability_constant, 3)
+        self.assertEqual(model._parmest_num_scenarios, 3)
         self.assertEqual(list(model.scenario_indices), [0, 1, 2])
         self.assertEqual(list(model.exp_scenarios.keys()), [0, 1, 2])
         self.assertEqual(
@@ -2298,19 +2298,36 @@ class TestParmestBlockEF(unittest.TestCase):
             pest.cov_est()
 
     @unittest.skipIf(not ipopt_available, "The 'ipopt' solver is not available")
-    def test_q_opt_solves_block_ef_and_returns_theta(self):
+    def test_solve_extensive_form_returns_result_without_storing_it(self):
         pest = _build_estimator([(1.0, 2.0), (2.0, 4.0)])
 
-        obj, theta = pest._Q_opt()
+        result = pest._solve_extensive_form()
+
+        self.assertTrue(result.optimal)
+        self.assertEqual(result.termination_condition, pyo.TerminationCondition.optimal)
+        self.assertAlmostEqual(result.theta["theta"], 1.5, places=7)
+        self.assertAlmostEqual(result.obj, 0.125, places=7)
+        self.assertFalse(hasattr(pest, "ef_instance"))
+        self.assertFalse(hasattr(pest, "estimated_theta"))
+
+    @unittest.skipIf(not ipopt_available, "The 'ipopt' solver is not available")
+    def test_theta_est_stores_estimate(self):
+        pest = _build_estimator([(1.0, 2.0), (2.0, 4.0)])
+
+        obj, theta = pest.theta_est()
 
         self.assertAlmostEqual(theta["theta"], 1.5, places=7)
         self.assertAlmostEqual(obj, 0.125, places=7)
+        self.assertEqual(pest.estimated_theta, theta)
+        self.assertEqual(pest.obj_value, obj)
+        self.assertEqual(pest.obj_probability_constant, 2)
+        self.assertEqual(len(pest.ef_instance.exp_scenarios), 2)
 
     @unittest.skipIf(not ipopt_available, "The 'ipopt' solver is not available")
     def test_q_opt_returns_requested_values(self):
         pest = _build_estimator([(1.0, 2.0), (2.0, 4.0)])
 
-        obj, theta, var_values = pest._Q_opt(return_values=["y"])
+        obj, theta, var_values = pest.theta_est(return_values=["y"])
 
         self.assertAlmostEqual(theta["theta"], 1.5, places=7)
         self.assertIsInstance(var_values, pd.DataFrame)
@@ -2320,24 +2337,54 @@ class TestParmestBlockEF(unittest.TestCase):
         self.assertAlmostEqual(var_values.loc[1, "y"], 3.5, places=7)
 
     @unittest.skipIf(not ipopt_available, "The 'ipopt' solver is not available")
-    def test_q_opt_fixed_theta_returns_objective_theta_and_status(self):
+    def test_solve_extensive_form_fixed_theta(self):
         pest = _build_estimator([(1.0, 2.0), (2.0, 4.0)])
 
-        obj, theta, status = pest._Q_opt(theta_vals={"theta": 1.0}, fix_theta=True)
+        result = pest._solve_extensive_form(theta_vals={"theta": 1.0}, fix_theta=True)
 
-        self.assertEqual(status, pyo.TerminationCondition.optimal)
-        self.assertEqual(theta, {"theta": 1.0})
-        self.assertAlmostEqual(obj, 0.25, places=8)
+        self.assertEqual(result.termination_condition, pyo.TerminationCondition.optimal)
+        self.assertEqual(result.theta, {"theta": 1.0})
+        self.assertAlmostEqual(result.obj, 0.25, places=8)
 
     @unittest.skipIf(not ipopt_available, "The 'ipopt' solver is not available")
-    def test_q_opt_fixed_theta_infeasible_returns_none(self):
+    def test_solve_extensive_form_fixed_theta_infeasible(self):
         pest = _build_bounded_estimator([(1.0, 2.0), (2.0, 3.0)])
 
-        obj, theta, status = pest._Q_opt(theta_vals={"theta": 2.0}, fix_theta=True)
+        result = pest._solve_extensive_form(theta_vals={"theta": 2.0}, fix_theta=True)
 
-        self.assertIsNone(obj)
-        self.assertEqual(theta, {"theta": 2.0})
-        self.assertEqual(status, pyo.TerminationCondition.infeasible)
+        self.assertFalse(result.optimal)
+        self.assertIsNone(result.obj)
+        self.assertEqual(result.theta, {"theta": 2.0})
+        self.assertEqual(
+            result.termination_condition, pyo.TerminationCondition.infeasible
+        )
+
+    @unittest.skipIf(not ipopt_available, "The 'ipopt' solver is not available")
+    def test_analyses_keep_the_theta_est_estimate(self):
+        # Bootstrap, leave-N-out and objective_at_theta solve other problems;
+        # they must not replace the estimate that cov_est uses
+        data = [(1.0, 2.0), (2.0, 4.0), (3.0, 4.5), (4.0, 6.5)]
+        analyses = {
+            "bootstrap": lambda p: p.theta_est_bootstrap(3, seed=1),
+            "leaveNout": lambda p: p.theta_est_leaveNout(1),
+            "objective_at_theta": lambda p: p.objective_at_theta(
+                theta_values=pd.DataFrame([[0.0]], columns=["theta"])
+            ),
+        }
+        for name, analysis in analyses.items():
+            with self.subTest(name):
+                pest = _build_estimator(data)
+                obj, theta = pest.theta_est()
+                ef_instance = pest.ef_instance
+                cov = pest.cov_est()
+
+                analysis(pest)
+
+                self.assertEqual(pest.estimated_theta, theta)
+                self.assertEqual(pest.obj_value, obj)
+                self.assertIs(pest.ef_instance, ef_instance)
+                self.assertEqual(pest.obj_probability_constant, len(data))
+                pd.testing.assert_frame_equal(pest.cov_est(), cov)
 
     @unittest.skipIf(not ipopt_available, "The 'ipopt' solver is not available")
     def test_objective_at_theta_fixed_value(self):

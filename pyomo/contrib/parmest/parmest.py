@@ -45,7 +45,7 @@ import json
 from collections.abc import Callable
 from itertools import combinations
 from functools import singledispatchmethod
-from collections import defaultdict
+from collections import defaultdict, namedtuple
 
 from pyomo.common.dependencies import (
     attempt_import,
@@ -61,7 +61,10 @@ import pyomo.environ as pyo
 
 from pyomo.opt import SolverFactory
 from pyomo.environ import Block, ComponentUID
-from pyomo.opt.results.solver import assert_optimal_termination
+from pyomo.opt.results.solver import (
+    assert_optimal_termination,
+    check_optimal_termination,
+)
 from pyomo.common.flags import NOTSET
 
 from pyomo.contrib.sensitivity_toolbox.sens import get_dsdp
@@ -1005,6 +1008,13 @@ def _expand_prior_FIM(experiment, prior_FIM):
     return expanded_prior_FIM
 
 
+# Result of one extensive form solve (see Estimator._solve_extensive_form)
+_SolveResult = namedtuple(
+    "_SolveResult",
+    ["model", "results", "termination_condition", "optimal", "obj", "theta"],
+)
+
+
 class Estimator:
     """
     Parameter estimation class
@@ -1361,6 +1371,8 @@ class Estimator:
         model : ConcreteModel
             Pyomo model with scenario blocks for parameter estimation. Contains indexed block for
             each experiment in exp_list or bootlist.
+
+        The model is not stored on the Estimator; see _store_estimate.
         """
         model = pyo.ConcreteModel()
 
@@ -1402,14 +1414,14 @@ class Estimator:
             bootlist if bootlist is not None else list(range(len(self.exp_list)))
         )
 
-        # get the probability constant that is applied to the objective function
         # parmest solves the estimation problem by applying equal probabilities to
         # the objective function of all the scenarios from the experiment list
-        self.obj_probability_constant = len(scenario_numbers)
+        num_scenarios = len(scenario_numbers)
+        model._parmest_num_scenarios = num_scenarios
 
         # Index scenario blocks by position, not experiment number, so bootstrap
         # samples with repeated experiments are preserved.
-        model.scenario_indices = pyo.RangeSet(0, self.obj_probability_constant - 1)
+        model.scenario_indices = pyo.RangeSet(0, num_scenarios - 1)
 
         model.scenario_number = pyo.Param(
             model.scenario_indices,
@@ -1466,179 +1478,132 @@ class Estimator:
                     block.Total_Cost_Objective.expr
                     for block in m.exp_scenarios.values()
                 )
-                / self.obj_probability_constant
+                / num_scenarios
             )
 
         model.Obj = pyo.Objective(rule=total_obj, sense=pyo.minimize)
 
-        self.ef_instance = model
         return model
 
-    def _Q_opt(
-        self,
-        return_values=None,
-        bootlist=None,
-        solver="ef_ipopt",
-        theta_vals=None,
-        fix_theta=False,
+    def _solve_extensive_form(
+        self, bootlist=None, theta_vals=None, fix_theta=False, solver="ef_ipopt"
     ):
         """
-        _Q_opt method for parameter estimation using an extensive form
-        optimization problem with scenario blocks for each experiment.
+        Build and solve the extensive form model, without changing the
+        Estimator.
 
-        Scenario blocks are created by cloning the original model for
-        each experiment and linking the parameter variables across blocks.
-        The objective is defined as the average of the individual scenario
-        objectives, which allows for simultaneous optimization across
-        all experiments.
-
-
-        Steps:
-        1. Load model - parmest model should be labeled
-        2. Create scenario blocks - clone model to have one per experiment
-        3. Define objective and constraints for the block
-        4. Solve the block as a single problem
-        5. Analyze results and extract parameter estimates
+        Every solve in parmest goes through this method. It does not raise
+        for a non-optimal solve and does not store anything on the
+        Estimator: the caller decides what a non-optimal solve means and
+        whether the result becomes the Estimator's estimate (see
+        _store_estimate).
 
         Parameters
         ----------
-        return_values : list, optional
-            List of variable names to return values for. Default is None.
         bootlist : list, optional
-            List of bootstrap experiment numbers to use. If None, use all experiments in exp_list.
-            Default is None.
+            Experiment numbers to use (with repeats for a bootstrap sample).
+            If None, use all experiments in exp_list. Default is None.
         theta_vals : dict, optional
-            Dictionary of theta values to set in the model. If None, use default values from experiment class.
-            Default is None.
-        solver : str, optional
-            Solver to use for optimization. Default is "ef_ipopt".
+            Starting (or, with fix_theta, fixed) theta values keyed by theta
+            name. If None, use the values from the Experiment. Default is None.
         fix_theta : bool, optional
-            If True, fix the theta values in the model. If False, leave them free.
-            Default is False.
+            If True, fix theta at theta_vals. Default is False.
+        solver : str, optional
+            Solver to use. Only "ef_ipopt" is supported. Default is "ef_ipopt".
+
         Returns
         -------
-        obj_value : float or None
-            Objective value of the solved model.
-
-            If fix_theta is False, this is the optimal objective value.
-
-            If fix_theta is True, this is the objective value at the fixed
-            theta values. If the fixed-theta problem does not return a
-            solution, obj_value is None.
-        theta_estimates : dict
-            Dictionary of theta values keyed by theta name.
-
-            If fix_theta is False, this contains the estimated parameter values
-            that optimize the objective.
-
-            If fix_theta is True, this contains the fixed theta values used in
-            the model.
-        var_values : pd.DataFrame, optional
-            DataFrame of variable values for the variables specified in
-            return_values. Only returned when fix_theta is False and
-            return_values is not None and contains at least one valid variable
-            name. The DataFrame has one row per scenario block and columns
-            corresponding to the variable names in return_values.
-        termination_condition : pyomo.opt.TerminationCondition, optional
-            Solver termination condition. Only returned when fix_theta is True.
-
+        _SolveResult
+            The solved model, the solver results and termination condition,
+            whether the solve is optimal, the objective value (None if no
+            solution was loaded) and the theta values keyed by name.
         """
-        # Create extended form model with scenario blocks
         model = self._create_scenario_blocks(
             bootlist=bootlist, theta_vals=theta_vals, fix_theta=fix_theta
         )
-        expanded_theta_names = list(model._parmest_theta_names)
 
-        logger.debug("Parmest _Q_opt model with scenario blocks:")
-
+        logger.debug("Parmest extensive form model with scenario blocks:")
         if logger.isEnabledFor(logging.DEBUG):
             model.pprint()
 
-        # Check solver and set options
         if solver == "k_aug":
             raise RuntimeError("k_aug no longer supported.")
         if solver == "ef_ipopt":
             sol = SolverFactory('ipopt')
         else:
             raise RuntimeError("Unknown solver in Q_Opt=" + solver)
-        # Currently, parmest is only tested with ipopt via ef_ipopt
-        # No other pyomo solvers have been verified to work with parmest from current release
-        # to my knowledge.
-
         if self.solver_options is not None:
             for key in self.solver_options:
                 sol.options[key] = self.solver_options[key]
 
-        # Solve model without loading solution values until the termination
-        # condition has been checked.
-        solve_result = sol.solve(model, tee=self.tee, load_solutions=False)
-        termination_condition = solve_result.solver.termination_condition
+        # Load the solution only once the termination condition is known
+        results = sol.solve(model, tee=self.tee, load_solutions=False)
+        termination_condition = results.solver.termination_condition
+        optimal = check_optimal_termination(results)
 
-        if fix_theta and (
-            len(solve_result.solution) == 0
-            or termination_condition == pyo.TerminationCondition.infeasible
-        ):
-            theta_estimates = {
-                name: pyo.value(model.parmest_theta[name])
-                for name in expanded_theta_names
-            }
-            obj_value = None
-            return obj_value, theta_estimates, termination_condition
+        # An estimate is only loaded if optimal. A fixed-theta solve also
+        # loads a non-optimal solution unless it is infeasible, as
+        # objective_at_theta has always reported those objectives.
+        load = optimal or (
+            fix_theta
+            and len(results.solution) > 0
+            and termination_condition != pyo.TerminationCondition.infeasible
+        )
+        if load:
+            model.solutions.load_from(results)
 
-        if not fix_theta:
-            assert_optimal_termination(solve_result)
+        theta = {
+            name: pyo.value(model.parmest_theta[name])
+            for name in model._parmest_theta_names
+        }
+        obj = pyo.value(model.Obj) if load else None
+        return _SolveResult(model, results, termination_condition, optimal, obj, theta)
 
-        model.solutions.load_from(solve_result)
+    def _estimate(self, bootlist=None, solver="ef_ipopt"):
+        """
+        Estimate theta from the experiments in bootlist (all if None).
 
-        # Extract objective value
-        obj_value = pyo.value(model.Obj)
-        theta_estimates = {}
-        # Extract theta estimates from parent model
-        for name in expanded_theta_names:
-            theta_estimates[name] = pyo.value(model.parmest_theta[name])
+        Raises if the solve is not optimal. Nothing is stored on the
+        Estimator, so bootstrap and leave-N-out samples leave the
+        theta_est estimate in place.
+        """
+        result = self._solve_extensive_form(bootlist=bootlist, solver=solver)
+        assert_optimal_termination(result.results)
+        return result
 
-        self.obj_value = obj_value
-        self.estimated_theta = theta_estimates
+    def _store_estimate(self, result):
+        """
+        Make a solved extensive form the Estimator's estimate, which cov_est
+        and the other methods that analyze the fit use.
+        """
+        self.ef_instance = result.model
+        self.obj_probability_constant = result.model._parmest_num_scenarios
+        self.obj_value = result.obj
+        # A copy, so that changes to the returned dict do not change the estimate
+        self.estimated_theta = dict(result.theta)
 
-        # If fixing theta, return objective value, theta estimates, and solver status
-        if fix_theta:
-            return obj_value, theta_estimates, termination_condition
-
-        # Extract return values if requested
-        # Assumes the model components are named the same in each block, and are pyo.Vars.
-        if return_values is not None and len(return_values) > 0:
-            var_values = []
-            # In the scenario blocks structure, exp_scenarios is an IndexedBlock
-            exp_blocks = model.exp_scenarios.values()
-            # Loop over each experiment block and extract requested variable values
-            for exp_i in exp_blocks:
-                # In each block, extract requested variables
-                vals = {}
-                for var in return_values:
-                    # Find the variable in the block
-                    exp_i_var = exp_i.find_component(str(var))
-                    # Check if variable exists in the block
-                    if exp_i_var is None:
-                        continue
-                    # Extract value(s) from variable
-                    if type(exp_i_var) == ContinuousSet:
-                        temp = list(exp_i_var)
-                    else:
-                        temp = [pyo.value(_) for _ in exp_i_var.values()]
-                    if len(temp) == 1:
-                        vals[var] = temp[0]
-                    else:
-                        vals[var] = temp
-                # Only append if vals is not empty
-                if len(vals) > 0:
-                    var_values.append(vals)
-            # Convert to DataFrame
-            var_values = pd.DataFrame(var_values)
-
-        if return_values is not None and len(return_values) > 0:
-            return obj_value, theta_estimates, var_values
-        else:
-            return obj_value, theta_estimates
+    @staticmethod
+    def _scenario_values(model, return_values):
+        """
+        Values of the variables named in return_values in each scenario block,
+        as a DataFrame with one row per block. Variables that a block does not
+        have are skipped.
+        """
+        var_values = []
+        for block in model.exp_scenarios.values():
+            vals = {}
+            for var in return_values:
+                block_var = block.find_component(str(var))
+                if block_var is None:
+                    continue
+                if type(block_var) == ContinuousSet:
+                    temp = list(block_var)
+                else:
+                    temp = [pyo.value(v) for v in block_var.values()]
+                vals[var] = temp[0] if len(temp) == 1 else temp
+            if len(vals) > 0:
+                var_values.append(vals)
+        return pd.DataFrame(var_values)
 
     def _cov_at_theta(self, method, solver, step):
         """
@@ -2005,7 +1970,12 @@ class Estimator:
                 solver=solver, return_values=return_values
             )
 
-        return self._Q_opt(solver=solver, return_values=return_values, bootlist=None)
+        result = self._estimate(solver=solver)
+        self._store_estimate(result)
+        if return_values is not None and len(return_values) > 0:
+            var_values = self._scenario_values(result.model, return_values)
+            return result.obj, result.theta, var_values
+        return result.obj, result.theta
 
     def cov_est(self, method="finite_difference", solver="ipopt", step=1e-3):
         """
@@ -2106,7 +2076,7 @@ class Estimator:
 
         bootstrap_theta = list()
         for idx, sample in local_list:
-            objval, thetavals = self._Q_opt(bootlist=list(sample))
+            thetavals = self._estimate(bootlist=list(sample)).theta
             thetavals['samples'] = sample
             bootstrap_theta.append(thetavals)
 
@@ -2166,7 +2136,7 @@ class Estimator:
 
         lNo_theta = list()
         for idx, sample in local_list:
-            objval, thetavals = self._Q_opt(bootlist=list(sample))
+            thetavals = self._estimate(bootlist=list(sample)).theta
             lNo_s = list(set(range(len(self.exp_list))) - set(sample))
             thetavals['lNo'] = np.sort(lNo_s)
             lNo_theta.append(thetavals)
@@ -2353,22 +2323,20 @@ class Estimator:
 
         if len(all_thetas) > 0:
             for Theta in local_thetas:
-                obj, thetvals, worststatus = self._Q_opt(
-                    theta_vals=Theta, fix_theta=True
-                )
-
-                if worststatus == pyo.TerminationCondition.infeasible or obj is None:
+                result = self._solve_extensive_form(theta_vals=Theta, fix_theta=True)
+                if result.obj is None:
                     all_obj.append(None)
                 else:
-                    all_obj.append([Theta[name] for name in theta_names] + [obj])
+                    all_obj.append([Theta[name] for name in theta_names] + [result.obj])
 
         else:
-            obj, thetvals, worststatus = self._Q_opt(theta_vals=None, fix_theta=True)
-
-            if worststatus == pyo.TerminationCondition.infeasible or obj is None:
+            result = self._solve_extensive_form(theta_vals=None, fix_theta=True)
+            if result.obj is None:
                 all_obj.append(None)
             else:
-                all_obj.append([thetvals[name] for name in theta_names] + [obj])
+                all_obj.append(
+                    [result.theta[name] for name in theta_names] + [result.obj]
+                )
 
         global_all_obj = task_mgr.allgather_global_data(all_obj)
         global_all_obj = [row for row in global_all_obj if row is not None]
