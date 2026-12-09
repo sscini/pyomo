@@ -3768,13 +3768,13 @@ class IndexedOutputExperiment(Experiment):
         return self.model
 
 
-def _build_estimator(data, include_second_output=False):
+def _build_estimator(data, include_second_output=False, **estimator_kwargs):
     exp_list = [
         LinearThetaExperiment(x=x, y=y, include_second_output=include_second_output)
         for x, y in data
     ]
 
-    return parmest.Estimator(exp_list, obj_function="SSE")
+    return parmest.Estimator(exp_list, obj_function="SSE", **estimator_kwargs)
 
 
 def _build_indexed_theta_estimator(data):
@@ -3965,8 +3965,12 @@ class TestParmestBlockEF(unittest.TestCase):
 
     @unittest.skipIf(not ipopt_available, "The 'ipopt' solver is not available")
     def test_objective_at_theta_rejects_non_optimal_solve(self):
-        pest = _build_estimator([(1.0, 2.0), (2.0, 4.0)])
-        pest.solver_options = {"max_iter": 0}
+        # The Estimator's solver gets solver_options when it is built. The
+        # legacy ipopt interface is used because ipopt_v2's presolve solves
+        # this linear fixed-theta problem without calling ipopt.
+        pest = _build_estimator(
+            [(1.0, 2.0), (2.0, 4.0)], solver="ipopt", solver_options={"max_iter": 0}
+        )
 
         theta_values = pd.DataFrame([[3.0]], columns=["theta"])
         obj_at_theta = pest.objective_at_theta(theta_values=theta_values)
@@ -4235,6 +4239,44 @@ class TestEstimatorSolver(unittest.TestCase):
         pest.solver_options["max_iter"] = 0
         with self.assertRaisesRegex(RuntimeError, "maxIterations"):
             pest.theta_est(solver="ipopt")
+
+    @unittest.skipIf(not ipopt_available, "The 'ipopt' solver is not available")
+    def test_objective_at_theta_uses_estimator_solver(self):
+        # The fixed-theta solves of objective_at_theta and
+        # experiment_results_at_theta use the Estimator's solver: with
+        # max_iter = 0 they stop before converging (the initial y values are
+        # not consistent with these theta values)
+        theta_values = pd.DataFrame([[0.0], [3.0]], columns=["theta"])
+        solver = pyo.SolverFactory("ipopt")
+        solver.options["max_iter"] = 0
+        pest = parmest.Estimator(self.exp_list, obj_function="SSE", solver=solver)
+
+        obj_at_theta = pest.objective_at_theta(theta_values)
+        self.assertTrue(obj_at_theta["obj"].isna().all())
+        for separate_experiments in (False, True):
+            results = pest.experiment_results_at_theta(
+                theta_values, separate_experiments=separate_experiments
+            )
+            self.assertEqual(
+                set(results["solver_termination"]),
+                {str(pyo.TerminationCondition.maxIterations)},
+            )
+
+    @unittest.skipIf(not ipopt_available, "The 'ipopt' solver is not available")
+    def test_state_initialization_uses_estimator_solver(self):
+        # The state initialization of multistart (and profile likelihood)
+        # uses the Estimator's solver: with max_iter = 0 it does not converge
+        solver = pyo.SolverFactory("ipopt")
+        solver.options["max_iter"] = 0
+        pest = parmest.Estimator(self.exp_list, obj_function="SSE", solver=solver)
+
+        results, _, _ = pest.theta_est_multistart(
+            user_supplied_vals={"theta": [0.5, 1.5]}
+        )
+        self.assertEqual(
+            set(results["initialization_termination"]),
+            {str(pyo.TerminationCondition.maxIterations)},
+        )
 
     @parameterized.parameterized.expand([("ipopt",), ("bonmin",), ("couenne",)])
     def test_nonlinear_solvers_match_default(self, solver_name):
