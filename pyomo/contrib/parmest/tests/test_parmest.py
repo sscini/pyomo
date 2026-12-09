@@ -1333,7 +1333,7 @@ class TestRooneyBiegler(unittest.TestCase):
         )
         self.assertEqual(pest.n_multistart_calls, 0)
 
-    @parameterized.expand([("SSE", None), ("SSE_weighted", 0.5)])
+    @parameterized.parameterized.expand([("SSE", None), ("SSE_weighted", 0.5)])
     def test_profile_lr_stat_is_likelihood_ratio(self, obj_function, sigma):
         pest = self._estimator(obj_function=obj_function, measure_error=sigma)
         prof, _, theta_hat, _ = pest.profile_likelihood(
