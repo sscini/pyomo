@@ -1238,8 +1238,8 @@ class TestRooneyBiegler(unittest.TestCase):
                 atol=1e-6,
             )
 
-    def test_profile_failure_recorded_continue(self):
-        pest = self._estimator()
+    def _profile_with_failed_point(self, **estimator_kwargs):
+        pest = self._estimator(**estimator_kwargs)
         obj_hat, theta_hat = pest.theta_est()
         # asymptote = 150 is outside the model bounds, so only that solve fails
         with LoggingIntercept(level=logging.WARNING) as LOG:
@@ -1253,10 +1253,22 @@ class TestRooneyBiegler(unittest.TestCase):
 
         prof = prof.loc["asymptote"]
         self.assertEqual(len(prof), 4)
-        self.assertIn("exception", str(prof.loc[150.0, "status"]))
         self.assertFalse(bool(prof.loc[150.0, "success"]))
         self.assertTrue(np.isnan(prof.loc[150.0, "obj"]))
         self.assertTrue(prof.drop(index=150.0)["success"].all())
+        return str(prof.loc[150.0, "status"])
+
+    def test_profile_failure_recorded_continue(self):
+        # The default solver (ipopt_v2) reports the violated bound as an
+        # infeasible termination, which is recorded as the point's status
+        status = self._profile_with_failed_point()
+        self.assertEqual(status, str(pyo.TerminationCondition.infeasible))
+
+    def test_profile_failure_recorded_continue_legacy_ipopt(self):
+        # The legacy ipopt interface raises for the violated bound; the
+        # exception message is recorded as the point's status
+        status = self._profile_with_failed_point(solver="ipopt")
+        self.assertTrue(status.startswith("exception: "), status)
 
     def test_profile_nonoptimal_point_records_termination(self):
         pest = self._estimator(solver_options={"max_iter": 1})
