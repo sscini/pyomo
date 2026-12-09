@@ -4607,7 +4607,7 @@ class TestEstimatorSolver(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "maxIterations"):
             pest.theta_est(solver="ipopt")
 
-    @parameterized.expand([("ipopt",), ("bonmin",), ("couenne",)])
+    @parameterized.parameterized.expand([("ipopt",), ("bonmin",), ("couenne",)])
     def test_nonlinear_solvers_match_default(self, solver_name):
         # other solvers give the same results as ipopt_v2 on this linear model
         if not ipopt_available:
