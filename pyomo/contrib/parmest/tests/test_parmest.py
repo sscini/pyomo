@@ -4236,7 +4236,7 @@ class TestEstimatorSolver(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "maxIterations"):
             pest.theta_est(solver="ipopt")
 
-    @parameterized.expand([("ipopt",), ("bonmin",), ("couenne",)])
+    @parameterized.parameterized.expand([("ipopt",), ("bonmin",), ("couenne",)])
     def test_nonlinear_solvers_match_default(self, solver_name):
         # Other nonlinear solvers from SolverFactory should give the same
         # estimate, covariance and objective values as the default (ipopt_v2)
