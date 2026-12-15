@@ -602,6 +602,115 @@ def _compute_jacobian(experiment, theta_vals, step, solver, tee, solver_options)
     return J
 
 
+# A negative eigenvalue smaller than this, relative to the largest, is round-off
+_NEGATIVE_EIGENVALUE_RTOL = 1e-8
+
+_SINGULAR_MATRIX_ADVICE = (
+    "Consider fixing or reparameterizing these parameters, collecting more "
+    "informative data, or adding prior information (regularization='L2')."
+)
+
+
+def _check_information_matrix(matrix, theta_names, inverse=False):
+    """
+    Check that a FIM (or inverse reduced Hessian) is finite, positive
+    semi-definite and nonsingular, after scaling it to a unit diagonal
+
+    Parameters
+    ----------
+    matrix : numpy.ndarray
+        Square matrix ordered as theta_names
+    theta_names : list of str
+        Names of the estimated parameters
+    inverse : bool, optional
+        True if the matrix is an inverse reduced Hessian. Default is False
+
+    Returns
+    -------
+    scale : numpy.ndarray
+        Diagonal of the scaling matrix D
+    scaled_matrix : numpy.ndarray
+        The scaled matrix D M D
+
+    Raises
+    ------
+    RuntimeError
+        If the matrix has non-finite entries, is not positive semi-definite,
+        or is singular
+    """
+    matrix = np.asarray(matrix, dtype=float)
+    n = matrix.shape[0]
+    matrix_name = "inverse reduced Hessian" if inverse else "FIM"
+
+    if not np.all(np.isfinite(matrix)):
+        raise RuntimeError(
+            f"The {matrix_name} has non-finite entries (nan or inf), so the "
+            f"covariance matrix is not defined. Check the model and the "
+            f"measurement errors."
+        )
+
+    diag = np.abs(np.diag(matrix))
+    scale = np.zeros(n)
+    scale[diag > 0] = 1.0 / np.sqrt(diag[diag > 0])
+    scaled_matrix = matrix * np.outer(scale, scale)
+
+    # eigh reads only one triangle, so symmetrize to use both
+    eigen_values, eigen_vectors = np.linalg.eigh(
+        0.5 * (scaled_matrix + scaled_matrix.T)
+    )
+    largest = np.max(np.abs(eigen_values)) if n else 0.0
+    # numpy's default matrix_rank tolerance
+    rank_tol = largest * n * np.finfo(float).eps
+    negative_tol = largest * _NEGATIVE_EIGENVALUE_RTOL
+
+    def loadings(direction):
+        return ", ".join(
+            f"{name} ({weight:.3g})"
+            for name, weight in zip(theta_names, direction)
+            if abs(weight) > 1e-3
+        )
+
+    if n and eigen_values[0] < -negative_tol:
+        direction = loadings(eigen_vectors[:, 0])
+        if inverse:
+            raise RuntimeError(
+                f"The reduced Hessian is not positive semi-definite, so the "
+                f"estimate is not a local minimum. Its inverse has a negative "
+                f"eigenvalue ({eigen_values[0]:.3g}, of the inverse scaled to "
+                f"a unit diagonal) in the direction involving: {direction}. "
+                f"Check the solver status or try other initial values."
+            )
+        raise RuntimeError(
+            f"The FIM is not positive semi-definite, so it does not define a "
+            f"covariance matrix. Its smallest eigenvalue "
+            f"({eigen_values[0]:.3g}, of the FIM scaled to a unit diagonal) is "
+            f"negative, in the direction involving: {direction}. Check the "
+            f"measurement errors and the prior FIM."
+        )
+
+    rank = int(np.sum(eigen_values > rank_tol))
+    if rank < n:
+        if inverse:
+            # the undetermined direction has the largest eigenvalue of the inverse
+            raise RuntimeError(
+                f"The reduced Hessian is singular (its inverse has rank {rank} "
+                f"of {n}), so the covariance matrix is not defined: the data "
+                f"do not determine all parameters. The direction with the "
+                f"largest variance involves: {loadings(eigen_vectors[:, -1])}. "
+                f"{_SINGULAR_MATRIX_ADVICE}"
+            )
+        raise RuntimeError(
+            f"The FIM is singular (rank {rank} of {n}), so the covariance "
+            f"matrix is not defined: the data do not determine all parameters. "
+            f"The direction with the smallest eigenvalue "
+            f"({eigen_values[0]:.3g}, of the FIM scaled to a unit diagonal) "
+            f"involves: {loadings(eigen_vectors[:, 0])}. "
+            f"{_SINGULAR_MATRIX_ADVICE}"
+        )
+
+    return scale, scaled_matrix
+
+
 # Compute the covariance matrix of the estimated parameters
 def compute_covariance_matrix(
     experiment_list,
@@ -712,17 +821,11 @@ def compute_covariance_matrix(
         # the prior information is added with the same scaling for both
         FIM += expanded_prior_FIM * regularization_weight
 
-    # calculate the covariance matrix
-    try:
-        cov = np.linalg.inv(FIM)
-    except np.linalg.LinAlgError:
-        cov = np.linalg.pinv(FIM)
-        logger.warning("The FIM is singular. Using pseudo-inverse instead.")
+    # raise if the FIM is non-finite, indefinite or singular
+    scale, scaled_FIM = _check_information_matrix(FIM, list(theta_vals.keys()))
 
-    # check if the covariance matrix is positive semi-definite
-    eigen_values = np.linalg.eigvalsh(cov)
-    if any(eig_val < -1e-10 for eig_val in eigen_values):
-        logger.warning("The covariance matrix is not positive semi-definite.")
+    # calculate the covariance matrix, cov = D (D F D)^-1 D
+    cov = np.linalg.inv(scaled_FIM) * np.outer(scale, scale)
 
     cov = pd.DataFrame(cov, index=theta_vals.keys(), columns=theta_vals.keys())
 
@@ -1614,6 +1717,20 @@ class Estimator:
                     solver_options=self.solver_options,
                     tee=self.tee,
                 )
+            )
+
+            if inv_red_hes is None:
+                raise RuntimeError(
+                    f"The solve for the inverse reduced Hessian did not "
+                    f"terminate optimally (termination condition: "
+                    f"{solve_result.solver.termination_condition}), so the "
+                    f"covariance matrix cannot be computed with the "
+                    f"'reduced_hessian' method."
+                )
+
+            # the inverse reduced Hessian must pass the same checks as a FIM
+            _check_information_matrix(
+                inv_red_hes, list(self.estimated_theta.keys()), inverse=True
             )
 
             self.inv_red_hes = inv_red_hes
