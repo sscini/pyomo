@@ -213,7 +213,7 @@ def _validate_prior_FIM(prior_FIM, require_psd=True):
             raise ValueError("prior_FIM must be positive semi-definite.")
 
 
-def _calculate_L2_penalty(model, prior_FIM, theta_ref=None):
+def _calculate_L2_penalty(model, prior_FIM, theta_ref=None, theta_vars=None):
     """
     Calculates (theta - theta_ref)^T * prior_FIM * (theta - theta_ref)
     using label-based alignment for safety and subsets for efficiency.
@@ -227,6 +227,9 @@ def _calculate_L2_penalty(model, prior_FIM, theta_ref=None):
     theta_ref: dict, optional
         Reference parameter values used in regularization.
         If None, defaults to the current parameter values in the model.
+    theta_vars: dict, optional
+        Parameter name to the variable used for theta in the quadratic form.
+        If None, the unknown parameters of ``model`` are used.
     Returns
     -------
     expr : Pyomo expression
@@ -283,8 +286,9 @@ def _calculate_L2_penalty(model, prior_FIM, theta_ref=None):
 
     # Construct the Quadratic Form (The L2 term)
     # Create the (theta - theta_ref) vector, ensuring alignment by parameter name
+    var_map = param_map if theta_vars is None else theta_vars
     delta_params = np.array(
-        [param_map[p] - theta_ref[p] for p in common_params]
+        [var_map[p] - theta_ref[p] for p in common_params]
     )  # (theta - theta_ref) vector
 
     # Compute the quadratic form: delta^T * FIM * delta
@@ -1175,6 +1179,10 @@ class Estimator:
     regularization_weight: float, optional
         Weighting factor for the regularization term. Used with
         ``regularization="L2"``. Default is 1.0.
+        The regularization term is added once, not once per experiment.
+        With ``obj_function="SSE"``, the penalty is weighed against unscaled
+        residuals (as if sigma = 1) and a warning is logged; use
+        ``"SSE_weighted"`` with measurement errors.
     solver: str, OptSolver, LegacySolverWrapper, or SolverBase, optional
         Solver name, e.g., 'ipopt_v2', or a solver object, e.g.,
         ``SolverFactory('ipopt_v2')`` (``pyomo.opt``) or
@@ -1297,6 +1305,14 @@ class Estimator:
             self.prior_FIM = prior_FIM
             self.theta_ref = theta_ref
             self.regularization_weight = regularization_weight
+
+            if self.obj_function == ObjectiveType.SSE:
+                logger.warning(
+                    "Estimator: with obj_function='SSE' and regularization='L2', "
+                    "SSE weighs the prior as if sigma = 1, so the estimate and "
+                    "cov_est use different priors. Use obj_function="
+                    "'SSE_weighted' with measurement errors."
+                )
 
         else:
             raise ValueError(
@@ -1450,24 +1466,9 @@ class Estimator:
                 self.covariance_objective = None
                 base_objective = self.obj_function
 
-            if self.regularization is None:
-                second_stage_rule = base_objective
-            elif self.regularization == RegularizationType.L2:
-                second_stage_rule = lambda m: L2_regularized_objective(
-                    m,
-                    prior_FIM=self.prior_FIM,
-                    theta_ref=self.theta_ref,
-                    regularization_weight=self.regularization_weight,
-                    obj_function=base_objective,
-                )
-            else:
-                raise ValueError(
-                    f"Unsupported regularization option: {self.regularization}. "
-                    f"Choose from {[e.value for e in RegularizationType]}."
-                )
-
+            # data term only; the prior is added once in _create_scenario_blocks
             model.FirstStageCost = pyo.Expression(expr=0)
-            model.SecondStageCost = pyo.Expression(rule=second_stage_rule)
+            model.SecondStageCost = pyo.Expression(rule=base_objective)
 
             def TotalCost_rule(model):
                 return model.FirstStageCost + model.SecondStageCost
@@ -1605,19 +1606,57 @@ class Estimator:
             for obj in block.component_objects(pyo.Objective):
                 obj.deactivate()
 
+        # the prior is written once, on the parent theta
+        model.parmest_L2_penalty = pyo.Expression(
+            expr=self._regularization_penalty(model, template_model)
+        )
+
         def total_obj(m):
             return (
                 sum(
                     block.Total_Cost_Objective.expr
                     for block in m.exp_scenarios.values()
                 )
-                / self.obj_probability_constant
-            )
+                + m.parmest_L2_penalty
+            ) / self.obj_probability_constant
 
         model.Obj = pyo.Objective(rule=total_obj, sense=pyo.minimize)
 
         self.ef_instance = model
         return model
+
+    def _regularization_penalty(self, model, template_model):
+        """
+        Prior term of the combined objective, on the parent theta variables
+
+        Parameters
+        ----------
+        model : ConcreteModel
+            Extensive form model with parent theta variables ``parmest_theta``
+        template_model : ConcreteModel
+            Labeled model of the first experiment, for names and ``theta_ref``
+
+        Returns
+        -------
+        expr : Pyomo expression or float
+            ``regularization_weight * (theta - theta_ref)^T prior_FIM (theta - theta_ref)``,
+            halved for ``SSE`` and ``SSE_weighted``. Zero without regularization.
+        """
+        # Regularization applies only to objectives that parmest builds
+        if self.regularization is None or not self.obj_function:
+            return 0.0
+
+        theta_vars = {name: model.parmest_theta[name] for name in model.parmest_theta}
+        l2_term = _calculate_L2_penalty(
+            template_model,
+            prior_FIM=self.prior_FIM,
+            theta_ref=self.theta_ref,
+            theta_vars=theta_vars,
+        )
+        if self.covariance_objective in (SSE, SSE_weighted):
+            # match the 1/2 of the built-in objectives
+            l2_term = 0.5 * l2_term
+        return self.regularization_weight * l2_term
 
     def _Q_opt(
         self,
