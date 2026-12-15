@@ -1963,30 +1963,6 @@ class Estimator:
             l2_term = 0.5 * l2_term
         return self.regularization_weight * l2_term
 
-    # Attributes set by an estimate and read by cov_est
-    _ESTIMATION_STATE_ATTRS = (
-        "ef_instance",
-        "estimated_theta",
-        "obj_value",
-        "obj_probability_constant",
-    )
-
-    def _save_estimation_state(self):
-        """Return the estimation attributes that are set."""
-        state = {}
-        for attr in self._ESTIMATION_STATE_ATTRS:
-            if hasattr(self, attr):
-                state[attr] = getattr(self, attr)
-        return state
-
-    def _restore_estimation_state(self, state):
-        """Restore the state from _save_estimation_state."""
-        for attr in self._ESTIMATION_STATE_ATTRS:
-            if attr in state:
-                setattr(self, attr, state[attr])
-            elif hasattr(self, attr):
-                delattr(self, attr)
-
     def _copy_scenario_values(self, source, target):
         """
         Copy the free variable values of a solved extensive form model into a
@@ -3172,7 +3148,7 @@ class Estimator:
         theta_names = list(theta_starts.columns)
         multistart_result = _build_multistart_table(theta_starts)
 
-        prior_state = self._save_estimation_state()
+        prior_state = _save_estimation_state(self)
 
         # Only optimal starts are compared
         best_obj = np.nan
@@ -3228,7 +3204,7 @@ class Estimator:
             logger.warning(
                 f"None of the {len(theta_starts)} starts terminated optimally."
             )
-            self._restore_estimation_state(prior_state)
+            _restore_estimation_state(self, prior_state)
         else:
             self.ef_instance = best_model
             self.estimated_theta = best_theta
@@ -3692,7 +3668,7 @@ class Estimator:
         n_rebaseline = 0
 
         # Profile solves overwrite the estimate; restore it afterwards
-        prior_state = self._save_estimation_state()
+        prior_state = _save_estimation_state(self)
         try:
             while True:
                 rows, best_obj, best_theta = self._profile_sweep(
@@ -3727,7 +3703,7 @@ class Estimator:
                     break
                 n_rebaseline += 1
         finally:
-            self._restore_estimation_state(prior_state)
+            _restore_estimation_state(self, prior_state)
 
         profiles = pd.DataFrame(rows)
         profiles = profiles.set_index(["profiled_theta", "theta_value"])
@@ -3919,7 +3895,7 @@ class Estimator:
         local_tasks = task_mgr.global_to_local_data(list(enumerate(all_thetas)))
 
         # Combined solves overwrite the estimation attributes used by cov_est
-        prior_state = self._save_estimation_state()
+        prior_state = _save_estimation_state(self)
 
         local_results = []
         try:
@@ -3932,7 +3908,7 @@ class Estimator:
                 objective = np.nan if objective is None else objective
                 local_results.append((experiment_rows, theta_row + [objective]))
         finally:
-            self._restore_estimation_state(prior_state)
+            _restore_estimation_state(self, prior_state)
 
         global_results = task_mgr.allgather_global_data(local_results)
         all_experiment_rows = []
