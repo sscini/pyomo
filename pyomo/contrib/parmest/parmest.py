@@ -1997,7 +1997,7 @@ class Estimator:
                 source_theta = cuid.find_component_on(source_block)
                 target._parmest_experiment_theta[i, name] = source_theta.value
 
-    def _initialize_scenario_states(self, model):
+    def _initialize_scenario_states(self, model, solver=None):
         """
         Initialize each scenario block's states at its current theta by solving
         it with theta fixed, retrying with continuation in theta if needed.
@@ -2006,6 +2006,9 @@ class Estimator:
         ----------
         model : ConcreteModel
             Extensive form model from _create_scenario_blocks.
+        solver : OptSolver or LegacySolverWrapper, optional
+            The solver of the estimation solve that follows (see _Q_opt).
+            Default is None, which uses the Estimator's solver.
 
         Returns
         -------
@@ -2013,10 +2016,7 @@ class Estimator:
             "optimal" if every block solved, otherwise the first failing
             termination condition.
         """
-        sol = SolverFactory('ipopt')
-        if self.solver_options is not None:
-            for key in self.solver_options:
-                sol.options[key] = self.solver_options[key]
+        sol = self.solver if solver is None else solver
 
         # Equal theta steps tried in turn; 1 is a direct solve
         continuation_steps = (1, 4, 16)
@@ -2310,11 +2310,6 @@ class Estimator:
         if warm_start_model is not None:
             self._copy_scenario_values(warm_start_model, model)
 
-        # Make the states consistent with the starting theta
-        self._initialization_termination = None
-        if initialize_states:
-            self._initialization_termination = self._initialize_scenario_states(model)
-
         # Check solver and set options
         if solver == "k_aug":
             raise RuntimeError("k_aug no longer supported.")
@@ -2324,6 +2319,14 @@ class Estimator:
             sol = _get_solver(solver, self.solver_options)
         else:
             sol = _get_solver(solver)
+
+        # Make the states consistent with the starting theta, with the same
+        # solver as the estimation solve
+        self._initialization_termination = None
+        if initialize_states:
+            self._initialization_termination = self._initialize_scenario_states(
+                model, sol
+            )
 
         # Solve model without loading solution values until the termination
         # condition has been checked.
@@ -3783,7 +3786,8 @@ class Estimator:
 
     def _solve_fixed_theta_model(self, model):
         """
-        Solve a model with fixed theta, loading the solution only if optimal.
+        Solve a model with fixed theta with the Estimator's solver, loading
+        the solution only if optimal.
 
         Returns
         -------
@@ -3792,12 +3796,7 @@ class Estimator:
         termination_condition : pyomo.opt.TerminationCondition
             Solver termination condition
         """
-        sol = SolverFactory('ipopt')
-        if self.solver_options is not None:
-            for key in self.solver_options:
-                sol.options[key] = self.solver_options[key]
-
-        solve_result = sol.solve(model, tee=self.tee, load_solutions=False)
+        solve_result = self.solver.solve(model, tee=self.tee, load_solutions=False)
         optimal = check_optimal_termination(solve_result)
         if optimal:
             model.solutions.load_from(solve_result)
@@ -3849,7 +3848,7 @@ class Estimator:
     ):
         """
         Objective value and solver termination of each experiment, solved with
-        theta fixed at each row of theta_values
+        theta fixed at each row of theta_values using the Estimator's solver.
 
         Parameters
         ----------
