@@ -360,6 +360,36 @@ class _FailingStartsEstimator(parmest.Estimator):
         return super()._Q_opt(theta_vals=theta_vals, **kwargs)
 
 
+class _InitRecordingEstimator(parmest.Estimator):
+    """Estimator that records profile solve starting thetas and multistart calls"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.profile_theta_inits = []
+        self.n_multistart_calls = 0
+
+    def theta_est_multistart(self, *args, **kwargs):
+        self.n_multistart_calls += 1
+        return super().theta_est_multistart(*args, **kwargs)
+
+    def _Q_opt(self, *args, **kwargs):
+        if kwargs.get("fixed_theta_values"):
+            self.profile_theta_inits.append(dict(kwargs["theta_vals"]))
+        return super()._Q_opt(*args, **kwargs)
+
+
+def _rooney_biegler_profiled_rate_constant(data, asymptote):
+    """Rate constant minimizing the SSE with the asymptote fixed, found with scipy"""
+    t = data["hour"].to_numpy(float)
+    y = data["y"].to_numpy(float)
+    return scipy.optimize.minimize_scalar(
+        lambda b: np.sum((y - asymptote * (1 - np.exp(-b * t))) ** 2),
+        bounds=(0.0, 10.0),
+        method="bounded",
+        options={"xatol": 1e-10},
+    ).x
+
+
 @unittest.skipIf(
     not parmest.parmest_available,
     "Cannot test parmest: required dependencies are missing",
@@ -1047,6 +1077,650 @@ class TestRooneyBiegler(unittest.TestCase):
             pest.estimated_theta, {"asymptote": 1.23, "rate_constant": 4.56}
         )
         self.assertEqual(pest.obj_value, 7.89)
+
+    # Profile likelihood (profile_likelihood)
+
+    def test_profile_likelihood_results(self):
+        pest = self._estimator()
+        obj_hat, theta_hat = pest.theta_est()
+        prof, intervals, _, new_obj_hat = pest.profile_likelihood(
+            "asymptote",
+            alphas=[0.9, 0.95],
+            grid=[22.0, 16.0, 19.0],
+            theta_hat=dict(theta_hat),
+            obj_hat=obj_hat,
+        )
+        self.assertEqual(prof.index.names, ["profiled_theta", "theta_value"])
+        self.assertEqual(
+            list(prof.columns),
+            [
+                "obj",
+                "status",
+                "success",
+                "solve_time",
+                "lr_stat",
+                0.9,
+                0.95,
+                "starting_asymptote",
+                "starting_rate_constant",
+                "converged_asymptote",
+                "converged_rate_constant",
+            ],
+        )
+        self.assertEqual(intervals.index.names, ["profiled_theta", "alpha"])
+        self.assertEqual(
+            list(intervals.columns),
+            [
+                "theta_hat",
+                "lower",
+                "upper",
+                "threshold",
+                "lower_bounded",
+                "upper_bounded",
+            ],
+        )
+        self.assertEqual(
+            list(intervals.index), [("asymptote", 0.9), ("asymptote", 0.95)]
+        )
+        prof = prof.loc["asymptote"]
+        np.testing.assert_allclose(
+            prof.index, [16.0, 19.0, theta_hat["asymptote"], 22.0]
+        )
+        self.assertTrue(prof["success"].all())
+        # The asymptote is fixed; the rate constant is re-estimated
+        np.testing.assert_allclose(prof["converged_asymptote"], prof.index)
+        for a, b in prof["converged_rate_constant"].items():
+            self.assertAlmostEqual(
+                b, _rooney_biegler_profiled_rate_constant(self.data, a), places=5
+            )
+        # The baseline is the profile minimum
+        self.assertAlmostEqual(prof["obj"].min(), new_obj_hat, places=8)
+
+    def test_profile_warmstart_neighbor_values_used(self):
+        # theta_hat["rate_constant"] is off so warm starts differ from it
+        theta_hat = {"asymptote": 19.0, "rate_constant": 1.0}
+        grid = [19.0, 20.0, 21.0]
+
+        pest = self._estimator(estimator_class=_InitRecordingEstimator)
+        prof, _, _, _ = pest.profile_likelihood(
+            "asymptote",
+            grid=grid,
+            theta_hat=theta_hat,
+            obj_hat=10.0,
+            warmstart="neighbor",
+        )
+        inits = pest.profile_theta_inits
+        self.assertEqual([init["asymptote"] for init in inits], grid)
+        # First solve starts from theta_hat, later ones from the previous point
+        self.assertEqual(inits[0]["rate_constant"], 1.0)
+        prof = prof.loc["asymptote"]
+        self.assertAlmostEqual(
+            inits[1]["rate_constant"],
+            prof.loc[19.0, "converged_rate_constant"],
+            places=10,
+        )
+        self.assertAlmostEqual(
+            inits[2]["rate_constant"],
+            prof.loc[20.0, "converged_rate_constant"],
+            places=10,
+        )
+        # The starting values of each solve are recorded
+        self.assertEqual(
+            [init["rate_constant"] for init in inits],
+            prof["starting_rate_constant"].tolist(),
+        )
+
+        pest = self._estimator(estimator_class=_InitRecordingEstimator)
+        pest.profile_likelihood(
+            "asymptote", grid=grid, theta_hat=theta_hat, obj_hat=10.0, warmstart="none"
+        )
+        self.assertEqual(
+            [init["rate_constant"] for init in pest.profile_theta_inits],
+            [1.0, 1.0, 1.0],
+        )
+
+    def test_copy_scenario_values_warm_starts_states(self):
+        pest = self._estimator()
+        pest._Q_opt(
+            theta_vals={"asymptote": 20.0, "rate_constant": 0.5},
+            fixed_theta_values={"asymptote": 20.0},
+        )
+        source = pest.ef_instance
+        b20 = pyo.value(source.parmest_theta["rate_constant"])
+        target = pest._create_scenario_blocks(
+            theta_vals={"asymptote": 21.0, "rate_constant": b20},
+            fixed_theta_values={"asymptote": 21.0},
+        )
+
+        pest._copy_scenario_values(source, target)
+
+        hours = self.data["hour"].to_numpy(float)
+        for i, hour in enumerate(hours):
+            block = target.exp_scenarios[i]
+            # Free states and thetas come from the previous solution
+            self.assertAlmostEqual(
+                pyo.value(block.y), 20.0 * (1 - np.exp(-b20 * hour)), places=6
+            )
+            self.assertAlmostEqual(pyo.value(block.rate_constant), b20, places=6)
+            # The fixed theta keeps the new grid value
+            self.assertEqual(pyo.value(block.asymptote), 21.0)
+            self.assertTrue(block.asymptote.fixed)
+            self.assertAlmostEqual(
+                target._parmest_experiment_theta[i, "asymptote"], 20.0
+            )
+
+        pest._initialize_scenario_states(target)
+        for i, hour in enumerate(hours):
+            block = target.exp_scenarios[i]
+            self.assertAlmostEqual(
+                pyo.value(block.y), 21.0 * (1 - np.exp(-b20 * hour)), places=6
+            )
+            self.assertFalse(block.rate_constant.fixed)
+
+    def test_profile_initialize_states_same_profile(self):
+        obj_hat, theta_hat = self._estimator().theta_est()
+        kwargs = dict(
+            grid=[16.0, 19.0, 22.0], theta_hat=dict(theta_hat), obj_hat=obj_hat
+        )
+        for warmstart in ("neighbor", "none"):
+            prof_on, _, _, _ = self._estimator().profile_likelihood(
+                "asymptote", warmstart=warmstart, **kwargs
+            )
+            prof_off, _, _, _ = self._estimator().profile_likelihood(
+                "asymptote", warmstart=warmstart, initialize_states=False, **kwargs
+            )
+            np.testing.assert_allclose(
+                prof_on["obj"].to_numpy(), prof_off["obj"].to_numpy(), atol=1e-8
+            )
+            np.testing.assert_allclose(
+                prof_on["converged_rate_constant"].to_numpy(),
+                prof_off["converged_rate_constant"].to_numpy(),
+                atol=1e-6,
+            )
+
+    def test_profile_failure_recorded_continue(self):
+        pest = self._estimator()
+        obj_hat, theta_hat = pest.theta_est()
+        # asymptote = 150 is outside the model bounds, so only that solve fails
+        with LoggingIntercept(level=logging.WARNING) as LOG:
+            prof, _, _, _ = pest.profile_likelihood(
+                "asymptote",
+                grid=[18.0, 150.0, 21.0],
+                theta_hat=dict(theta_hat),
+                obj_hat=obj_hat,
+            )
+        self.assertIn("outside the bounds", LOG.getvalue())
+
+        prof = prof.loc["asymptote"]
+        self.assertEqual(len(prof), 4)
+        self.assertIn("exception", str(prof.loc[150.0, "status"]))
+        self.assertFalse(bool(prof.loc[150.0, "success"]))
+        self.assertTrue(np.isnan(prof.loc[150.0, "obj"]))
+        self.assertTrue(prof.drop(index=150.0)["success"].all())
+
+    def test_profile_nonoptimal_point_records_termination(self):
+        pest = self._estimator(solver_options={"max_iter": 1})
+        # Iteration-limit solves are recorded by termination condition
+        prof, intervals, _, _ = pest.profile_likelihood(
+            "asymptote",
+            grid=[18.0, 21.0],
+            theta_hat={"asymptote": 19.0, "rate_constant": 1.0},
+            obj_hat=2.0,
+        )
+        self.assertEqual(len(prof), 3)
+        self.assertTrue(
+            (prof["status"] == str(pyo.TerminationCondition.maxIterations)).all()
+        )
+        self.assertFalse(prof["success"].any())
+        self.assertTrue(prof["obj"].isna().all())
+        # With every solve failed, no interval is bounded
+        self.assertFalse(prof[0.95].any())
+        self.assertTrue(intervals[["lower", "upper"]].isna().all().all())
+        self.assertFalse(intervals["lower_bounded"].any())
+        self.assertFalse(intervals["upper_bounded"].any())
+
+    def test_profile_auto_grid_from_bounds(self):
+        pest = self._estimator()
+        grid = pest._build_profile_grid(
+            profiled_theta="rate_constant",
+            grid=None,
+            n_grid=5,
+            model=pest._create_parmest_model(0),
+        )
+        self.assertEqual(grid.tolist(), [0.0, 2.5, 5.0, 7.5, 10.0])
+
+    def test_profile_baseline_from_multistart(self):
+        pest = self._estimator(estimator_class=_InitRecordingEstimator)
+        _, _, theta_hat, obj_hat = pest.profile_likelihood(
+            profiled_theta="asymptote",
+            grid=[16.0, 22.0],
+            use_multistart_for_baseline=True,
+            baseline_multistart_kwargs={
+                "n_starts": 3,
+                "multistart_sampling_method": "uniform_random",
+                "seed": 7,
+            },
+        )
+        self.assertEqual(pest.n_multistart_calls, 1)
+        self.assertAlmostEqual(obj_hat, 2.1658556, places=6)
+        self.assertAlmostEqual(theta_hat["asymptote"], 19.1426, places=3)
+
+    def test_profile_given_baseline_does_not_use_multistart(self):
+        pest = self._estimator(estimator_class=_InitRecordingEstimator)
+        obj_hat, theta_hat = pest.theta_est()
+        pest.profile_likelihood(
+            "asymptote",
+            grid=[18.0, 21.0],
+            theta_hat=dict(theta_hat),
+            obj_hat=obj_hat,
+            use_multistart_for_baseline=True,
+        )
+        self.assertEqual(pest.n_multistart_calls, 0)
+
+    @parameterized.expand([("SSE", None), ("SSE_weighted", 0.5)])
+    def test_profile_lr_stat_is_likelihood_ratio(self, obj_function, sigma):
+        pest = self._estimator(obj_function=obj_function, measure_error=sigma)
+        prof, _, theta_hat, _ = pest.profile_likelihood(
+            "asymptote", grid=[16.0, 18.0, 22.0]
+        )
+        self.assertTrue(prof["success"].all())
+
+        # Independent calculation from y = a * (1 - exp(-b * t))
+        t = self.data["hour"].to_numpy(float)
+        y = self.data["y"].to_numpy(float)
+
+        def ssr(a, b):
+            return np.sum((y - a * (1 - np.exp(-b * t))) ** 2)
+
+        ssr_hat = ssr(theta_hat["asymptote"], theta_hat["rate_constant"])
+        ssr_prof = np.array(
+            [
+                ssr(a, b)
+                for a, b in zip(
+                    prof["converged_asymptote"], prof["converged_rate_constant"]
+                )
+            ]
+        )
+        if obj_function == "SSE":
+            # Variance profiled out
+            expected = len(y) * np.log(ssr_prof / ssr_hat)
+        else:
+            # Known variance
+            expected = (ssr_prof - ssr_hat) / sigma**2
+        np.testing.assert_allclose(prof["lr_stat"], expected, rtol=1e-6, atol=1e-8)
+
+    def test_profile_lr_stat_undefined_for_custom_objective(self):
+        pest = self._estimator(obj_function=parmest.SSE)
+        with LoggingIntercept(level=logging.WARNING) as LOG:
+            prof, _, _, _ = pest.profile_likelihood("asymptote", grid=[18.0, 21.0])
+        self.assertIn(
+            "profile_likelihood: lr_stat is only defined for the 'SSE' and "
+            "'SSE_weighted' objectives, so it is set to NaN.",
+            LOG.getvalue(),
+        )
+        self.assertTrue(prof["success"].all())
+        self.assertTrue(prof["lr_stat"].isna().all())
+
+    def _l2_prior(self):
+        """Gaussian prior for the L2 tests, centered away from the estimate"""
+        prior_FIM = pd.DataFrame(
+            [[0.5, 0.0], [0.0, 10.0]],
+            index=["asymptote", "rate_constant"],
+            columns=["asymptote", "rate_constant"],
+        )
+        theta_ref = {"asymptote": 18.0, "rate_constant": 0.6}
+        return prior_FIM, theta_ref
+
+    def test_profile_lr_stat_with_l2_is_profile_posterior(self):
+        sigma = 0.5
+        prior_FIM, theta_ref = self._l2_prior()
+        pest = self._estimator(
+            obj_function="SSE_weighted",
+            measure_error=sigma,
+            regularization="L2",
+            prior_FIM=prior_FIM,
+            theta_ref=theta_ref,
+        )
+        with LoggingIntercept(level=logging.WARNING) as LOG:
+            prof, intervals, theta_hat, _ = pest.profile_likelihood(
+                "asymptote", grid=[16.0, 18.0, 22.0]
+            )
+        self.assertNotIn("lr_stat", LOG.getvalue())
+        self.assertTrue(prof["success"].all())
+
+        # Independent calculation; the penalty is added once per experiment
+        t = self.data["hour"].to_numpy(float)
+        y = self.data["y"].to_numpy(float)
+        P = prior_FIM.to_numpy(float)
+        ref = np.array([theta_ref["asymptote"], theta_ref["rate_constant"]])
+        S = len(y)
+
+        def neg2_log_posterior(a, b):
+            ssr = np.sum((y - a * (1 - np.exp(-b * t))) ** 2)
+            d = np.array([a, b]) - ref
+            return ssr / sigma**2 + S * d @ P @ d
+
+        hat = neg2_log_posterior(theta_hat["asymptote"], theta_hat["rate_constant"])
+        expected = np.array(
+            [
+                neg2_log_posterior(a, b) - hat
+                for a, b in zip(
+                    prof["converged_asymptote"], prof["converged_rate_constant"]
+                )
+            ]
+        )
+        np.testing.assert_allclose(prof["lr_stat"], expected, rtol=1e-6, atol=1e-8)
+
+    def test_profile_lr_stat_undefined_for_sse_with_l2(self):
+        prior_FIM, theta_ref = self._l2_prior()
+        pest = self._estimator(
+            regularization="L2", prior_FIM=prior_FIM, theta_ref=theta_ref
+        )
+        with LoggingIntercept(level=logging.WARNING) as LOG:
+            prof, _, _, _ = pest.profile_likelihood("asymptote", grid=[18.0, 21.0])
+        self.assertIn(
+            "profile_likelihood: lr_stat is not defined for the 'SSE' "
+            "objective with regularization, which weighs the prior as if "
+            "sigma = 1, and is set to NaN.",
+            LOG.getvalue(),
+        )
+        self.assertTrue(prof["success"].all())
+        self.assertTrue(prof["lr_stat"].isna().all())
+
+    def test_profile_lr_stat_sse_with_zero_weight_l2(self):
+        # A zero weight leaves the objective unregularized
+        prior_FIM, theta_ref = self._l2_prior()
+        pest = self._estimator(
+            regularization="L2",
+            prior_FIM=prior_FIM,
+            theta_ref=theta_ref,
+            regularization_weight=0.0,
+        )
+        with LoggingIntercept(level=logging.WARNING) as LOG:
+            prof, _, _, _ = pest.profile_likelihood("asymptote", grid=[18.0, 21.0])
+        self.assertNotIn("lr_stat", LOG.getvalue())
+        unregularized, _, _, _ = self._estimator().profile_likelihood(
+            "asymptote", grid=[18.0, 21.0]
+        )
+        np.testing.assert_allclose(
+            prof["lr_stat"], unregularized["lr_stat"], rtol=1e-6, atol=1e-8
+        )
+
+    def test_profile_lr_stat_perfect_fit(self):
+        # Data exactly on the model, so SSE_hat = 0
+        data = self.data.copy()
+        data["y"] = 19.0 * (1 - np.exp(-0.5 * data["hour"]))
+        pest = self._estimator(data=data)
+        with LoggingIntercept(level=logging.WARNING) as LOG:
+            prof, _, _, _ = pest.profile_likelihood(
+                "asymptote",
+                grid=[18.5, 19.5],
+                theta_hat={"asymptote": 19.0, "rate_constant": 0.5},
+                obj_hat=0.0,
+            )
+        self.assertIn(
+            "profile_likelihood: the baseline objective is zero, so "
+            "lr_stat is set to NaN.",
+            LOG.getvalue(),
+        )
+        self.assertTrue(prof["success"].all())
+        self.assertTrue(prof["lr_stat"].isna().all())
+
+    def test_split_grid_at_center(self):
+        pest = self._estimator()
+        branches = pest._split_grid_at_center([1.0, 1.5, 2.0, 2.5, 3.0], center=2.0)
+        self.assertEqual(branches, [[2.0, 2.5, 3.0], [1.5, 1.0]])
+        # The closest grid value starts the upper side
+        branches = pest._split_grid_at_center([1.0, 2.0, 3.0], center=2.0 + 1e-15)
+        self.assertEqual(branches, [[2.0, 3.0], [1.0]])
+        branches = pest._split_grid_at_center([2.0, 2.5], center=2.0)
+        self.assertEqual(branches, [[2.0, 2.5]])
+
+    def test_profile_failures_stop_only_one_side(self):
+        pest = self._estimator()
+        obj_hat, theta_hat = pest.theta_est()
+        # The solve at 120 (above the upper bound) fails and stops the upper side
+        with LoggingIntercept(level=logging.WARNING):
+            prof, _, _, _ = pest.profile_likelihood(
+                "asymptote",
+                grid=[15.0, 17.0, 22.0, 120.0, 130.0],
+                theta_hat=dict(theta_hat),
+                obj_hat=obj_hat,
+                max_consecutive_failures=1,
+            )
+        prof = prof.loc["asymptote"]
+        np.testing.assert_allclose(
+            prof.index, [15.0, 17.0, theta_hat["asymptote"], 22.0, 120.0]
+        )
+        self.assertFalse(bool(prof.loc[120.0, "success"]))
+        self.assertTrue(prof.drop(index=120.0)["success"].all())
+        for a in (15.0, 17.0):
+            self.assertAlmostEqual(
+                prof.loc[a, "converged_rate_constant"],
+                _rooney_biegler_profiled_rate_constant(self.data, a),
+                places=5,
+            )
+
+    def test_profile_restores_estimator_state(self):
+        pest = self._estimator()
+        obj_hat, theta_hat = pest.theta_est()
+        state = (pest.ef_instance, dict(pest.estimated_theta), pest.obj_value)
+        pest.profile_likelihood(
+            "asymptote", grid=[12.0, 30.0], theta_hat=dict(theta_hat), obj_hat=obj_hat
+        )
+        self.assertIs(pest.ef_instance, state[0])
+        self.assertEqual(pest.estimated_theta, state[1])
+        self.assertEqual(pest.obj_value, state[2])
+
+    def test_profile_lower_objective_updates_baseline(self):
+        pest = self._estimator()
+        obj_hat, theta_hat = pest.theta_est()
+        theta_hat = dict(theta_hat)
+        # The given obj_hat is too high
+        with LoggingIntercept(level=logging.WARNING) as LOG:
+            prof, _, new_theta_hat, new_obj_hat = pest.profile_likelihood(
+                "asymptote",
+                grid=[16.0, 22.0],
+                theta_hat=theta_hat,
+                obj_hat=obj_hat + 1.0,
+            )
+        self.assertIn(
+            f"profile_likelihood: a profile solve found a lower objective "
+            f"({new_obj_hat}) than the baseline ({obj_hat + 1.0}) "
+            f"at theta = {new_theta_hat}, which becomes the baseline. "
+            f"The Estimator estimate is not updated.",
+            LOG.getvalue(),
+        )
+
+        self.assertAlmostEqual(new_obj_hat, obj_hat, places=6)
+        for name, val in theta_hat.items():
+            self.assertAlmostEqual(new_theta_hat[name], val, places=4)
+        self.assertAlmostEqual(prof["lr_stat"].min(), 0.0, places=8)
+        self.assertEqual(pest.obj_value, obj_hat)
+
+    def test_profile_max_rebaseline_solves_again(self):
+        pest = self._estimator(estimator_class=_InitRecordingEstimator)
+        obj_hat, theta_hat = pest.theta_est()
+        # theta_hat["rate_constant"] is off and obj_hat is too high
+        bad_theta_hat = dict(theta_hat)
+        bad_theta_hat["rate_constant"] = 1.0
+        with LoggingIntercept(level=logging.WARNING) as LOG:
+            prof, _, _, new_obj_hat = pest.profile_likelihood(
+                "asymptote",
+                grid=[16.0, 22.0],
+                theta_hat=bad_theta_hat,
+                obj_hat=obj_hat + 1.0,
+                max_rebaseline=1,
+            )
+        self.assertIn(
+            "which becomes the baseline and the profiles are solved again.",
+            LOG.getvalue(),
+        )
+        self.assertNotIn("baseline. The Estimator", LOG.getvalue())
+        self.assertAlmostEqual(new_obj_hat, obj_hat, places=6)
+
+        # 2 sweeps of 3 grid values each
+        inits = pest.profile_theta_inits
+        self.assertEqual(len(inits), 6)
+        self.assertEqual(inits[0]["rate_constant"], 1.0)
+        self.assertAlmostEqual(
+            inits[3]["rate_constant"], theta_hat["rate_constant"], places=4
+        )
+        # Only the rows of the second sweep are returned
+        self.assertEqual(len(prof), 3)
+
+    def test_profile_no_lower_objective_keeps_baseline(self):
+        pest = self._estimator()
+        obj_hat, theta_hat = pest.theta_est()
+        with LoggingIntercept(level=logging.WARNING) as LOG:
+            _, _, new_theta_hat, new_obj_hat = pest.profile_likelihood(
+                "asymptote",
+                grid=[16.0, 22.0],
+                theta_hat=dict(theta_hat),
+                obj_hat=obj_hat,
+                max_rebaseline=1,
+            )
+        self.assertNotIn("found a lower objective", LOG.getvalue())
+        self.assertEqual(new_obj_hat, obj_hat)
+        self.assertEqual(new_theta_hat, dict(theta_hat))
+
+    def test_profile_intervals_interpolated(self):
+        pest = self._estimator()
+        profiles = pd.DataFrame(
+            {
+                "profiled_theta": ["asymptote"] * 6,
+                "theta_value": [15.0, 16.0, 17.0, 19.0, 21.0, 23.0],
+                "lr_stat": [5.0, np.nan, 2.0, 0.0, 1.0, 2.0],
+                "success": [True, False, True, True, True, True],
+            }
+        ).set_index(["profiled_theta", "theta_value"])
+        intervals = pest._profile_intervals(
+            profiles,
+            ["asymptote"],
+            {"asymptote": 19.0, "rate_constant": 0.5},
+            {0.9: 3.0},
+        )
+        row = intervals.loc[("asymptote", 0.9)]
+        self.assertEqual(row["theta_hat"], 19.0)
+        self.assertEqual(row["threshold"], 3.0)
+        # The failed solve at 16 is skipped
+        self.assertAlmostEqual(row["lower"], 17.0 - 2.0 / 3.0)
+        self.assertTrue(row["lower_bounded"])
+        # lr_stat stays below 3.0 above theta_hat
+        self.assertTrue(np.isnan(row["upper"]))
+        self.assertFalse(row["upper_bounded"])
+
+    def test_profile_invalid_arguments_raises(self):
+        pest = self._estimator()
+        with self.assertRaisesRegex(
+            TypeError, r"profiled_theta must be a string or a list/tuple of strings\."
+        ):
+            pest.profile_likelihood(1)
+        with self.assertRaisesRegex(
+            ValueError, r"At least one profiled theta must be provided\."
+        ):
+            pest.profile_likelihood([])
+        with self.assertRaisesRegex(
+            TypeError, r"Each profiled theta name must be a string\."
+        ):
+            pest.profile_likelihood(["asymptote", 1])
+        with self.assertRaisesRegex(
+            ValueError,
+            r"Duplicate profiled theta names are not allowed: "
+            r"\['asymptote', 'asymptote'\]",
+        ):
+            pest.profile_likelihood(["asymptote", "asymptote"])
+        with self.assertRaisesRegex(TypeError, r"n_grid must be an integer\."):
+            pest.profile_likelihood("asymptote", n_grid=2.0)
+        with self.assertRaisesRegex(ValueError, r"n_grid must be at least 2\."):
+            pest.profile_likelihood("asymptote", n_grid=1)
+        with self.assertRaisesRegex(
+            ValueError, r"warmstart must be either 'neighbor' or 'none'\."
+        ):
+            pest.profile_likelihood("asymptote", warmstart="previous")
+        with self.assertRaisesRegex(
+            TypeError, r"max_consecutive_failures must be an integer or None\."
+        ):
+            pest.profile_likelihood("asymptote", max_consecutive_failures=1.0)
+        with self.assertRaisesRegex(
+            ValueError, r"max_consecutive_failures must be greater than zero\."
+        ):
+            pest.profile_likelihood("asymptote", max_consecutive_failures=0)
+        with self.assertRaisesRegex(TypeError, r"return_theta_paths must be a bool\."):
+            pest.profile_likelihood("asymptote", return_theta_paths="yes")
+        with self.assertRaisesRegex(
+            TypeError, r"alphas must be a non-empty list of floats\."
+        ):
+            pest.profile_likelihood("asymptote", alphas=0.95)
+        with self.assertRaisesRegex(
+            ValueError, r"Each alpha must be between 0 and 1\."
+        ):
+            pest.profile_likelihood("asymptote", alphas=[95])
+        with self.assertRaisesRegex(
+            ValueError, r"Duplicate alphas are not allowed: \[0\.95, 0\.95\]"
+        ):
+            pest.profile_likelihood("asymptote", alphas=[0.95, 0.95])
+        with self.assertRaisesRegex(TypeError, r"max_rebaseline must be an integer\."):
+            pest.profile_likelihood("asymptote", max_rebaseline=1.0)
+        with self.assertRaisesRegex(
+            ValueError, r"max_rebaseline must be non-negative\."
+        ):
+            pest.profile_likelihood("asymptote", max_rebaseline=-1)
+        with self.assertRaisesRegex(
+            ValueError,
+            r"Unknown profile theta name\(s\): \['theta_c'\]\. Known names: "
+            r"\('asymptote', 'rate_constant'\)\.",
+        ):
+            pest.profile_likelihood("theta_c")
+
+        with self.assertRaisesRegex(
+            ValueError,
+            r"grid key\(s\) \['theta_c'\] are not profiled thetas: "
+            r"\['asymptote'\]\.",
+        ):
+            pest.profile_likelihood("asymptote", grid={"theta_c": [1.0]})
+
+        # theta_est fails here, so the grid checks run before the baseline
+        pest = self._estimator(solver_options={"max_iter": 1})
+        with self.assertRaisesRegex(
+            TypeError, r"grid must be a sequence of numeric values or None\."
+        ):
+            pest.profile_likelihood("asymptote", grid="20.0")
+        with self.assertRaisesRegex(
+            ValueError, r"Provided grid must contain at least one value\."
+        ):
+            pest.profile_likelihood("asymptote", grid=[])
+        with self.assertRaisesRegex(
+            ValueError,
+            r"Provided theta values \['rate_constant'\] do not match expected "
+            r"theta names \['asymptote', 'rate_constant'\]\.",
+        ):
+            pest.profile_likelihood(
+                "asymptote", grid=[19.0], theta_hat={"rate_constant": 0.5}, obj_hat=0.0
+            )
+
+    def test_fixed_theta_values_fix_at_given_values(self):
+        pest = self._estimator()
+        # No theta_vals: the asymptote is fixed at 20 from fixed_theta_values
+        obj, theta, term = pest._Q_opt(fixed_theta_values={"asymptote": 20.0})
+        self.assertEqual(str(term), str(pyo.TerminationCondition.optimal))
+        self.assertEqual(theta["asymptote"], 20.0)
+        self.assertAlmostEqual(
+            theta["rate_constant"],
+            _rooney_biegler_profiled_rate_constant(self.data, 20.0),
+            places=5,
+        )
+        # fixed_theta_values takes precedence over theta_vals
+        model = pest._create_scenario_blocks(
+            theta_vals={"asymptote": 15.0, "rate_constant": 0.5},
+            fixed_theta_values={"asymptote": 20.0},
+        )
+        self.assertTrue(model.parmest_theta["asymptote"].fixed)
+        self.assertEqual(pyo.value(model.parmest_theta["asymptote"]), 20.0)
+        self.assertFalse(model.parmest_theta["rate_constant"].fixed)
+        for block in model.exp_scenarios.values():
+            self.assertEqual(pyo.value(block.asymptote), 20.0)
+            self.assertTrue(block.asymptote.fixed)
 
 
 @unittest.skipIf(
