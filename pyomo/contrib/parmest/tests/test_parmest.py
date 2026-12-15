@@ -1400,17 +1400,16 @@ class TestRooneyBiegler(unittest.TestCase):
         self.assertNotIn("lr_stat", LOG.getvalue())
         self.assertTrue(prof["success"].all())
 
-        # Independent calculation; the penalty is added once per experiment
+        # Independent calculation; the penalty is added once (#4136)
         t = self.data["hour"].to_numpy(float)
         y = self.data["y"].to_numpy(float)
         P = prior_FIM.to_numpy(float)
         ref = np.array([theta_ref["asymptote"], theta_ref["rate_constant"]])
-        S = len(y)
 
         def neg2_log_posterior(a, b):
             ssr = np.sum((y - a * (1 - np.exp(-b * t))) ** 2)
             d = np.array([a, b]) - ref
-            return ssr / sigma**2 + S * d @ P @ d
+            return ssr / sigma**2 + d @ P @ d
 
         hat = neg2_log_posterior(theta_hat["asymptote"], theta_hat["rate_constant"])
         expected = np.array(
