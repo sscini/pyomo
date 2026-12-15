@@ -2006,7 +2006,7 @@ class Estimator:
         ----------
         model : ConcreteModel
             Extensive form model from _create_scenario_blocks.
-        solver : OptSolver or LegacySolverWrapper, optional
+        solver : OptSolver, LegacySolverWrapper, or SolverBase, optional
             The solver of the estimation solve that follows (see _Q_opt).
             Default is None, which uses the Estimator's solver.
 
@@ -2025,14 +2025,14 @@ class Estimator:
 
         def _solve_block(block):
             try:
-                results = sol.solve(block, tee=self.tee, load_solutions=False)
+                results = _solve(sol, block, tee=self.tee, load_solutions=False)
             except Exception as exc:
                 return False, f"exception: {exc}"
             # Load only optimal solutions so a failed solve keeps the current point
             if check_optimal_termination(results):
-                block.solutions.load_from(results)
-                return True, results.solver.termination_condition
-            return False, results.solver.termination_condition
+                _load_solution(block, results)
+                return True, _termination_condition(results)
+            return False, _termination_condition(results)
 
         worst = pyo.TerminationCondition.optimal
         for i in model.scenario_indices:
@@ -3796,11 +3796,11 @@ class Estimator:
         termination_condition : pyomo.opt.TerminationCondition
             Solver termination condition
         """
-        solve_result = self.solver.solve(model, tee=self.tee, load_solutions=False)
+        solve_result = _solve(self.solver, model, tee=self.tee, load_solutions=False)
         optimal = check_optimal_termination(solve_result)
         if optimal:
-            model.solutions.load_from(solve_result)
-        return optimal, solve_result.solver.termination_condition
+            _load_solution(model, solve_result)
+        return optimal, _termination_condition(solve_result)
 
     def _experiment_rows_at_theta(self, theta, separate_experiments):
         """
