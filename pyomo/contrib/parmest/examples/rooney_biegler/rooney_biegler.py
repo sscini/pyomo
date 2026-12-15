@@ -47,15 +47,19 @@ def rooney_biegler_model(data, theta=None, param_is_indexed=False):
         theta = {'asymptote': 15, 'rate_constant': 0.5}
 
     if not param_is_indexed:
-        model.asymptote = pyo.Var(initialize=theta['asymptote'])
-        model.rate_constant = pyo.Var(initialize=theta['rate_constant'])
+        model.asymptote = pyo.Var(initialize=theta['asymptote'], bounds=(0.1, 100))
+        model.rate_constant = pyo.Var(initialize=theta['rate_constant'], bounds=(0, 10))
 
         # Fix the unknown parameters
         model.asymptote.fix()
         model.rate_constant.fix()
     else:
         model.var_names = pyo.Set(initialize=["asymptote", "rate_constant"])
-        model.theta = pyo.Var(model.var_names, initialize=theta)
+        model.theta = pyo.Var(
+            model.var_names,
+            initialize=theta,
+            bounds={"asymptote": (0.1, 100), "rate_constant": (0, 10)},
+        )
 
         model.theta["asymptote"].fix()
         model.theta["rate_constant"].fix()
